@@ -117,6 +117,7 @@ class VisualMouthFollowMixin:
     LOCK_AXIS_TOL_RAD = math.radians(5.)
     RELOCK_AXIS_RAD = math.radians(10.)
     RELOCK_CONFIRM_S = 0.20
+    FEED_FINAL_LOCK_DISTANCE_M = 0.05
 
     def init_visual_follow(self, args):
         self.visual_follow_enabled = bool(self.visual_only_mode or args.visual_follow_after_fixed)
@@ -160,6 +161,7 @@ class VisualMouthFollowMixin:
         self.visual_feed_interrupted_reason = ''
         self.visual_feed_mouth = None
         self.visual_feed_locked = False
+        self.visual_feed_final_lock = False
         self.visual_feed_insert_depth = None
         self.visual_feed_start_spoon = None
         self.visual_feed_observed_mouth = None
@@ -238,6 +240,18 @@ class VisualMouthFollowMixin:
         if self.visual_follow_config.horizontal:
             target[2] = self.visual_feed_height
         return target
+
+    def latch_visual_feed_final_lock(self, spoon):
+        if self.visual_feed_final_lock or not (self.visual_feed_locked and self.visual_feed_trajectory_sent):
+            return
+        depth = float((spoon - self.visual_feed_mouth) @ self.visual_feed_axis)
+        remaining = self.visual_feed_insert_depth - depth
+        if depth >= 0. or remaining <= self.FEED_FINAL_LOCK_DISTANCE_M:
+            self.visual_feed_final_lock = True
+            self.get_logger().info(
+                f'冻结本次喂入目标: 勺心相对嘴平面={depth * 1000.:.1f}mm，'
+                f'沿锁定轴剩余 {remaining * 1000.:.1f}mm。'
+            )
 
     def visual_pose_callback(self, msg):
         stamp = self.visual_stamp_ns(msg)
@@ -870,7 +884,9 @@ class VisualMouthFollowMixin:
             else:
                 self.stop_episode("TIMEOUT", "视觉跟随等待超时", spoon)
             return
-        if self.visual_alignment_target is not None:
+        if feeding and self.visual_alignment_target is not None:
+            self.latch_visual_feed_final_lock(spoon)
+        if self.visual_alignment_target is not None and not self.visual_feed_final_lock:
             locked = self.visual_alignment_target
             lock_mouth = locked.position + self.visual_target_offset_world(locked.axis)
             standoff = self.visual_alignment_standoff or cfg.standoff
@@ -984,6 +1000,7 @@ class VisualMouthFollowMixin:
         self.visual_holding = False
         self.last_fsm_metrics = self.compute_fsm_metrics(spoon, quat)
         wrist_wrench_obs = self.compute_wrist_wrench_observation()
+        self.measure_timing_policy(ee_pos, quat, wrist_wrench_obs)
         error = float(np.linalg.norm(target - spoon))
         current_rot = R.from_quat(quat[[1, 2, 3, 0]])
         rotation_error = (goal_rot * current_rot.inv()).as_rotvec()
@@ -1030,6 +1047,7 @@ class VisualMouthFollowMixin:
                     self.visual_feed_observed_axis = axis.copy()
                 self.visual_feed_axis = axis.copy()
                 self.visual_feed_locked = bool(cfg.locked_feed)
+                self.visual_feed_final_lock = False
                 self.visual_feed_insert_depth = float(cfg.insert_depth)
                 self.visual_feed_height = float(spoon[2])
                 # Alignment is already complete; preserve the measured pose.
@@ -1140,4 +1158,3 @@ class VisualMouthFollowMixin:
                 or (now - self.visual_last_command_ns) * 1e-9 >= cfg.command_interval_s)):
             self.publish_joint_target(joint_target)
             self.visual_last_command_ns = now
-        self.measure_policy_during_visual_follow(ee_pos, quat, wrist_wrench_obs)

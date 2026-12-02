@@ -387,7 +387,7 @@ class VisualFeedAlignmentTest(unittest.TestCase):
                 break
         self.assertTrue(node.visual_feed_trajectory_sent)
         feed = node.trajectories[0]
-        node.current_joint_pos = np.asarray(feed.points[len(feed.points) // 2].positions)
+        node.current_joint_pos = np.asarray(feed.points[1].positions)
         locked_axis = node.visual_feed_axis.copy()
         moved = node.live_mouth + [0., 0., 0.025]
         for _ in range(10):
@@ -407,6 +407,65 @@ class VisualFeedAlignmentTest(unittest.TestCase):
         self.assertFalse(node.reset_started)
         self.assertFalse(node.visual_feed_trajectory_sent)
         np.testing.assert_allclose(node.mouth_pos, moved, atol=1e-7)
+
+    def test_head_pose_jump_near_feed_end_keeps_target_for_normal_withdrawal(self):
+        for remaining in (0.0165, 0.0483):
+            with self.subTest(remaining_mm=remaining * 1000.):
+                node = self.stationary_node()
+                node.visual_follow_config.standoff = 0.15
+                node.visual_follow_config.insert_depth = -0.008
+                node.live_mouth += node.mouth_axis * 0.09
+                for _ in range(35):
+                    node.send_sample()
+                    self.send_wrist_head(node, node.live_mouth, gap_mm=15.)
+                    node.tick()
+                    if node.visual_feed_trajectory_sent:
+                        break
+                self.assertTrue(node.visual_feed_trajectory_sent)
+                feed = node.trajectories[0]
+                target = node.visual_feed_target().copy()
+                axis = node.visual_feed_axis.copy()
+                distances = []
+                for point in feed.points:
+                    node.current_joint_pos = np.asarray(point.positions)
+                    distances.append(float((target - node.spoon_pose()[0]) @ axis))
+                distances = np.asarray(distances)
+                sample = np.flatnonzero(distances <= remaining)[0]
+                node.current_joint_pos = np.asarray(feed.points[sample].positions)
+                self.assertLessEqual(float((target - node.spoon_pose()[0]) @ axis), 0.05)
+                moved = node.live_mouth + [0., 0., 0.022]
+                for _ in range(10):
+                    self.send_wrist_head(node, moved, gap_mm=5.)
+                    node.tick()
+                self.assertTrue(node.visual_feed_final_lock)
+                self.assertIsNotNone(node.confirmed_visual_relock())
+                self.assertEqual(node.fsm_state, 'VISUAL_FEED')
+                self.assertEqual(len(node.trajectories), 1)
+                np.testing.assert_array_equal(node.visual_feed_target(), target)
+
+                early_sample = np.flatnonzero(distances > 0.05)[-1]
+                node.current_joint_pos = np.asarray(feed.points[early_sample].positions)
+                self.assertGreater(float((target - node.spoon_pose()[0]) @ axis), 0.05)
+                node.tick()
+                self.assertEqual(node.fsm_state, 'VISUAL_FEED')
+                self.assertEqual(len(node.trajectories), 1)
+
+                node.current_joint_pos = np.asarray(feed.points[-1].positions)
+                for _ in range(node.SUCCESS_HOLD_STEPS_AFTER_REACHED + 12):
+                    self.send_wrist_head(node, moved, gap_mm=5.)
+                    node.tick()
+                    if node.success_withdraw_trajectory_sent:
+                        break
+                self.assertTrue(node.success_withdraw_trajectory_sent)
+                self.assertEqual(node.fsm_state, 'SUCCESS_WITHDRAW')
+                self.assertFalse(node.visual_realign_after_withdraw)
+                self.assertEqual(len(node.trajectories), 2)
+                np.testing.assert_allclose(node.success_withdraw_direction, -axis, atol=1e-7)
+                node.current_joint_pos = np.asarray(node.trajectories[-1].points[-1].positions)
+                for _ in range(node.SUCCESS_WITHDRAW_STABLE_STEPS + 2):
+                    node.tick()
+                self.assertTrue(node.reset_started)
+                self.assertEqual(node.episode_stop_reason, 'SUCCESS')
 
 
 class WristCameraDepthTest(unittest.TestCase):

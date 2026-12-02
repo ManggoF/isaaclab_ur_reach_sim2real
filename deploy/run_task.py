@@ -55,7 +55,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
     """ROS2 node that deploys only the trained HARL arm policy on UR5e."""
 
     control_timing_recorder: ControlTimingRecorder | None = None
-    visual_timing_policy: HarlArmPolicy | None = None
+    joint_angle_recorder: JointAngleRecorder | None = None
+    timing_policy: HarlArmPolicy | None = None
 
     STATE_TOPIC = "/scaled_joint_trajectory_controller/controller_state"
     CMD_TOPIC = "/scaled_joint_trajectory_controller/joint_trajectory"
@@ -231,7 +232,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         self.visual_only_mode = bool(self.VISUAL_ONLY_MODE)
         self.policy: HarlArmPolicy | None = None
         self.safety_policy: HarlArmPolicy | None = None
-        self.visual_timing_policy = None
+        self.timing_policy = None
         self.rule_safety_enabled = bool(self.RULE_SAFETY_ENABLED and not self.visual_only_mode)
         self.learned_safety_enabled = bool(
             self.LOAD_SAFETY_POLICY_WHEN_RULE_OFF and not self.rule_safety_enabled and not self.visual_only_mode
@@ -247,9 +248,10 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             self.get_logger().warn(f"纯视觉的 arm 策略计时无法启用，视觉 IK 继续运行: {exc}")
         else:
             if self.visual_only_mode:
-                self.visual_timing_policy = arm_policy
+                self.timing_policy = arm_policy
             else:
                 self.policy = arm_policy
+                self.timing_policy = arm_policy.for_timing()
         if self.learned_safety_enabled:
             self.safety_policy = HarlArmPolicy(
                 str(self.SAFETY_POLICY_MODEL_PATH), obs_dim=self.SAFETY_POLICY_OBS_DIM,
@@ -277,7 +279,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         self.mouth_quat_wxyz: np.ndarray | None = None
         self.fixed_mouth_axis: np.ndarray | None = None
         self.previous_arm_action = np.zeros(6, dtype=np.float32)
-        self.previous_visual_policy_action = np.zeros_like(self.previous_arm_action)
+        self.previous_timing_action = np.zeros_like(self.previous_arm_action)
         self.wrist_wrench_sensor_raw = np.zeros(6, dtype=np.float32)
         # 策略原始力觉: 默认沿用tool0_controller/wrist_3_link方向，先扣传感器零偏再做符号对齐，仍保持 N/Nm。
         self.wrist_wrench_raw = np.zeros(6, dtype=np.float32)
@@ -368,13 +370,15 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             self.target_received = True
             self.last_face_time_ns = self.get_clock().now().nanoseconds
 
-        self.joint_angle_recorder: JointAngleRecorder | None = None
+        recording_start_ns = perf_counter_ns()
+        self.joint_angle_recorder = None
         try:
             self.joint_angle_recorder = JointAngleRecorder(
                 JOINT_ANGLE_RECORD_DIR,
                 self.JOINT_NAMES,
                 sample_period_s=self.control_period,
                 mode="dry_run" if args.dry_run else "motion",
+                start_ns=recording_start_ns,
             )
             self.get_logger().info(
                 f"六关节实际角度自动记录: csv={self.joint_angle_recorder.csv_path}；"
@@ -387,6 +391,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         execution_mode = "dry_run" if args.dry_run else "motion"
         self.control_timing_recorder = ControlTimingRecorder(
             CONTROL_TIMING_RECORD_DIR, self.control_period, f"{controller_mode}_{execution_mode}",
+            start_ns=recording_start_ns,
         )
 
         self.create_subscription(JointTrajectoryControllerState, self.STATE_TOPIC, self.joint_state_callback, 10)
@@ -441,10 +446,10 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             )
         if self.visual_only_mode:
             self.get_logger().info("VISUAL_ONLY_MODE=True：运动指令由视觉 IK 生成。")
-            if self.visual_timing_policy is not None:
+            if self.timing_policy is not None:
                 self.get_logger().info(
-                    f"arm 策略仅用于计时: model={self.visual_timing_policy.loaded_path}, "
-                    f"backend={self.visual_timing_policy.backend}"
+                    f"arm 策略仅用于计时: model={self.timing_policy.loaded_path}, "
+                    f"backend={self.timing_policy.backend}"
                 )
         else:
             assert self.policy is not None
@@ -546,18 +551,25 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             except OSError as exc:
                 self.get_logger().warn(f"关节角 CSV 写入失败: {exc}", throttle_duration_sec=2.0)
 
-    def save_joint_angle_curve(self, close_record: bool = False) -> None:
+    def save_run_curves(self) -> None:
+        joint = self.joint_angle_recorder
+        timing = self.control_timing_recorder
+        end_time_s = max(self.control_period, joint.last_time_s if joint else 0., timing.last_time_s if timing else 0.)
+        self.save_joint_angle_curve(end_time_s)
+        self.save_control_timing_curve(end_time_s)
+
+    def save_joint_angle_curve(self, end_time_s: float) -> None:
         recorder = self.joint_angle_recorder
         if recorder is None:
             return
         try:
-            png_path = recorder.close() if close_record else recorder.save_plot()
+            png_path = recorder.close(end_time_s=end_time_s)
             if png_path is not None:
                 self.get_logger().info(
                     f"六关节角度曲线已保存: png={png_path}, csv={recorder.csv_path}, "
                     f"samples={recorder.sample_count}"
                 )
-            elif close_record:
+            else:
                 self.get_logger().warn(f"未收到完整有效的六关节反馈，关节角 CSV 只有表头: {recorder.csv_path}")
         except Exception as exc:
             self.get_logger().warn(f"关节角曲线保存失败: {exc}；已记录的数据见 {recorder.csv_path}")
@@ -572,30 +584,34 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             self.control_timing_recorder.record(operation, self.fsm_state, start_ns, end_ns)
         return result
 
-    def measure_policy_during_visual_follow(
-        self, ee_pos: np.ndarray, ee_quat_wxyz: np.ndarray, wrist_wrench_obs: np.ndarray,
+    def measure_timing_policy(
+        self, ee_pos: np.ndarray, ee_quat_wxyz: np.ndarray, wrist_wrench_obs: np.ndarray | None = None,
     ) -> None:
-        policy = self.visual_timing_policy
-        if policy is None:
+        """Time inference on measured feedback without sending the resulting action."""
+        policy = self.timing_policy
+        if (policy is None or self.current_joint_pos is None or self.current_joint_vel is None
+                or self.mouth_pos is None or self.mouth_quat_wxyz is None):
             return
         try:
+            if wrist_wrench_obs is None:
+                wrist_wrench_obs = self.compute_wrist_wrench_observation(update_state=False)
             obs = self.compute_arm_observation(
                 ee_pos, ee_quat_wxyz, wrist_wrench_obs=wrist_wrench_obs,
-                previous_action=self.previous_visual_policy_action,
+                previous_action=self.previous_timing_action,
             )
             action = self.measure_control("arm_policy", policy.act, obs)
             clipped = np.clip(action, -self.args.action_limit, self.args.action_limit)
-            self.previous_visual_policy_action = self.limit_command_action(clipped)
+            self.previous_timing_action = self.limit_command_action(clipped)
         except Exception as exc:
-            self.visual_timing_policy = None
-            self.get_logger().warn(f"纯视觉的 arm 策略计时已停止，视觉 IK 继续运行: {exc}")
+            self.timing_policy = None
+            self.get_logger().warn(f"arm 策略的独立计时已停止: {exc}")
 
-    def save_control_timing_curve(self) -> None:
+    def save_control_timing_curve(self, end_time_s: float) -> None:
         recorder = self.control_timing_recorder
         if recorder is None:
             return
         try:
-            png_path = recorder.save()
+            png_path = recorder.save(end_time_s=end_time_s)
             self.get_logger().info(
                 f"策略推理间隔图已保存: png={png_path}, csv={recorder.csv_path}, samples={recorder.sample_count}"
             )
@@ -1911,7 +1927,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         if self.episode_stopped:
             return
         if self.fsm_state in {"SUCCESS_WITHDRAW", "SAFETY_WITHDRAW"}:
-            self.update_success_withdraw()
+            self.update_success_withdraw(record_timing=True)
             return
         if self.visual_follow_started:
             self.step_visual_follow()
@@ -1939,6 +1955,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         if self.visual_only_mode:
             self.start_visual_follow(spoon_center, ee_quat_wxyz)
             return
+        if self.fsm_state == "SUCCESS_HOLD":
+            self.measure_timing_policy(ee_pos, ee_quat_wxyz)
         if self.update_episode_fsm(spoon_center, ee_quat_wxyz):
             return
 
@@ -2170,8 +2188,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
                 spoon_center,
             )
 
-    def update_success_withdraw(self) -> None:
-        """反馈闭环撤回；完成前不运行策略，也不启动关节归位。"""
+    def update_success_withdraw(self, *, record_timing: bool = False) -> None:
+        """反馈闭环撤回；撤回到位后启动关节归位。"""
         assert self.success_withdraw_start_spoon is not None
         assert self.success_withdraw_direction is not None
         assert self.success_withdraw_quat_wxyz is not None
@@ -2231,6 +2249,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             return
 
         self.update_strengthened_safety_state(spoon_center, ee_quat_wxyz)
+        if record_timing:
+            self.measure_timing_policy(ee_pos, ee_quat_wxyz)
 
         pose_reached = (
             position_error <= self.SUCCESS_WITHDRAW_POSITION_TOL_M
@@ -2471,8 +2491,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         if not self.args.dry_run and self.current_joint_pos is not None and np.all(np.isfinite(self.current_joint_pos)):
             self.publish_joint_target(self.current_joint_pos)
         self.save_safety_gain_curve_outputs(reason_type)
-        self.save_joint_angle_curve()
-        self.save_control_timing_curve()
+        self.save_run_curves()
 
     def start_reset_after_success(self) -> bool:
         if ((not self.RESET_AFTER_SUCCESS and not self.safety_strengthen_active)
@@ -2505,6 +2524,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         assert self.reset_start_time_ns is not None
         now_ns = self.get_clock().now().nanoseconds
         elapsed_s = (now_ns - self.reset_start_time_ns) * 1e-9
+        ee_pose = None
         if self.safety_strengthen_active:
             ee_pose = self.lookup_ee_pose(require_fresh=True)
             if ee_pose is not None:
@@ -2517,6 +2537,11 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             and self.last_joint_state_time_ns is not None
             and (now_ns - self.last_joint_state_time_ns) * 1e-9 <= self.args.joint_state_timeout
         )
+        if feedback_valid and self.timing_policy is not None and not self.data_is_stale(require_target=False):
+            if ee_pose is None:
+                ee_pose = self.lookup_ee_pose(require_fresh=True, timeout_s=0.)
+            if ee_pose is not None:
+                self.measure_timing_policy(*ee_pose)
         settled = (
             self.current_joint_vel is not None and np.all(np.isfinite(self.current_joint_vel))
             and float(np.max(np.abs(self.current_joint_vel))) < 0.03
@@ -2551,14 +2576,15 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
                 safety_state["retreat_gain"] = 0.0
             self.publish_safety_state(safety_state)
         self.save_safety_gain_curve_outputs(self.episode_stop_reason or "SUCCESS")
-        self.save_joint_angle_curve()
-        self.save_control_timing_curve()
+        self.save_run_curves()
 
-    def lookup_ee_pose(self, require_fresh: bool = False) -> tuple[np.ndarray, np.ndarray] | None:
+    def lookup_ee_pose(self, require_fresh: bool = False, *, timeout_s: float = 0.05) -> tuple[np.ndarray, np.ndarray] | None:
         try:
-            transform = self.tf_buffer.lookup_transform(self.target_frame, self.ee_frame, rclpy.time.Time(), timeout=RclpyDuration(seconds=0.05))
+            transform = self.tf_buffer.lookup_transform(
+                self.target_frame, self.ee_frame, rclpy.time.Time(), timeout=RclpyDuration(seconds=timeout_s)
+            )
         except tf2_ros.TransformException as exc:
-            if not self.warned_missing_tf:
+            if timeout_s > 0. and not self.warned_missing_tf:
                 self.get_logger().warn(f"等待 TF {self.target_frame}->{self.ee_frame}: {exc}")
                 self.warned_missing_tf = True
             return None
@@ -2567,7 +2593,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             stamp_ns = transform.header.stamp.sec * 1_000_000_000 + transform.header.stamp.nanosec
             age_s = (self.get_clock().now().nanoseconds - stamp_ns) * 1.0e-9
             if abs(age_s) > self.args.joint_state_timeout:
-                self.get_logger().warn(f"撤回阶段 TF 超时 {age_s:.2f}s，暂停撤回。", throttle_duration_sec=1.0)
+                if timeout_s > 0.:
+                    self.get_logger().warn(f"撤回阶段 TF 超时 {age_s:.2f}s，暂停撤回。", throttle_duration_sec=1.0)
                 return None
         trans = transform.transform.translation
         rot = transform.transform.rotation
@@ -2634,7 +2661,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             clipped *= limit / max(norm, 1.0e-6)
         return clipped
 
-    def compute_wrist_wrench_observation(self) -> np.ndarray:
+    def compute_wrist_wrench_observation(self, *, update_state: bool = True) -> np.ndarray:
         """复现仿真的 wrench 限幅、缩放和每控制步一次的一阶低通。"""
         raw = np.nan_to_num(self.wrist_wrench_raw, nan=0.0, posinf=250.0, neginf=-250.0)
         force = self.clip_vector_norm(raw[:3], self.WRIST_FORCE_OBS_CLIP_N)
@@ -2647,11 +2674,14 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             policy_obs = scaled
         else:
             alpha = float(np.clip(self.WRIST_WRENCH_FILTER_ALPHA, 0.0, 1.0))
-            self.wrist_wrench_filtered = (
+            policy_obs = (
                 (1.0 - alpha) * self.wrist_wrench_filtered + alpha * scaled
             ).astype(np.float32)
-            policy_obs = self.wrist_wrench_filtered
+            if update_state:
+                self.wrist_wrench_filtered = policy_obs
 
+        if not update_state:
+            return policy_obs
         self.wrench_filter_step += 1
         self.wrist_wrench_policy_obs = policy_obs.astype(np.float32, copy=True)
         return self.wrist_wrench_policy_obs.copy()
@@ -2929,9 +2959,9 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             return False
         return True
 
-    def data_is_stale(self) -> bool:
+    def data_is_stale(self, *, require_target: bool = True) -> bool:
         now_ns = self.get_clock().now().nanoseconds
-        if (not self.visual_only_mode and not self.args.fixed_mouth_pose
+        if (require_target and not self.visual_only_mode and not self.args.fixed_mouth_pose
                 and self.fsm_state not in {"SUCCESS_WITHDRAW", "SAFETY_WITHDRAW"}):
             if self.last_face_time_ns is None or (now_ns - self.last_face_time_ns) * 1.0e-9 > self.args.target_timeout:
                 self.get_logger().warn("视觉目标超时，暂停发布策略动作。", throttle_duration_sec=1.0)
@@ -3068,8 +3098,7 @@ def main() -> None:
         # 允许 Ctrl-C 或外部 shutdown 安静退出，避免实机调试时刷出无意义 traceback。
         pass
     finally:
-        node.save_joint_angle_curve(close_record=True)
-        node.save_control_timing_curve()
+        node.save_run_curves()
         node.close_wrench_record()
         node.save_safety_gain_curve_outputs("shutdown")
         node.close_safety_gain_visualization()

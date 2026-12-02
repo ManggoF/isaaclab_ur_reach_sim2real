@@ -12,20 +12,24 @@ class ControlTimingRecorder:
         "safety_policy": ("Safety policy", "tab:orange"),
     }
 
-    def __init__(self, output_dir: Path, control_period_s: float, mode: str) -> None:
+    def __init__(self, output_dir: Path, control_period_s: float, mode: str, *, start_ns: int | None = None) -> None:
         self.control_period_ms = control_period_s * 1000.0
         self.mode = mode.replace("_", " ")
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         self.csv_path = output_dir / f"control_timing_{stamp}_{mode}.csv"
         self.png_path = self.csv_path.with_suffix(".png")
-        self._start_ns = perf_counter_ns()
+        self._start_ns = perf_counter_ns() if start_ns is None else start_ns
         self._previous_start_ns: dict[str, int] = {}
         self._samples: list[tuple[float, str, str, float, float | None]] = []
-        self._saved_sample_count: int | None = None
+        self._saved_plot: tuple[int, float | None] | None = None
 
     @property
     def sample_count(self) -> int:
         return len(self._samples)
+
+    @property
+    def last_time_s(self) -> float:
+        return self._samples[-1][0] if self._samples else 0.0
 
     def record(self, operation: str, state: str, start_ns: int, end_ns: int) -> None:
         previous_start = self._previous_start_ns.get(operation)
@@ -36,9 +40,10 @@ class ControlTimingRecorder:
             (end_ns - start_ns) / 1e6, interval_ms,
         ))
 
-    def save(self) -> Path:
+    def save(self, *, end_time_s: float | None = None) -> Path:
         """Write the CSV first so the samples survive a plotting failure."""
-        if self._saved_sample_count == self.sample_count:
+        plot = (self.sample_count, end_time_s)
+        if self._saved_plot == plot:
             return self.png_path
 
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -57,6 +62,8 @@ class ControlTimingRecorder:
         axis.set_ylabel("Start-to-start interval (ms)")
         axis.set_ylim(0, max(50.0, 1.1 * self.control_period_ms))
         axis.set_xlabel("Elapsed run time (s)")
+        if end_time_s is not None:
+            axis.set_xlim(0., end_time_s)
         axis.grid(True, alpha=0.3)
         axis.axhline(
             self.control_period_ms, color="0.45", linestyle="--", linewidth=1.0,
@@ -84,5 +91,5 @@ class ControlTimingRecorder:
             figure.savefig(self.png_path, dpi=180)
         finally:
             figure.clear()
-        self._saved_sample_count = self.sample_count
+        self._saved_plot = plot
         return self.png_path

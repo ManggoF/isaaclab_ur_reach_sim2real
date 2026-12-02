@@ -1,4 +1,5 @@
 import sys
+from copy import copy
 from pathlib import Path
 
 import numpy as np
@@ -197,6 +198,13 @@ class HarlArmPolicy:
         args.update(cfg.get("model", {}))
         args.update(cfg.get("algo", {}))
         return args
+
+    def for_timing(self) -> "HarlArmPolicy":
+        """Share model weights while keeping timing inference's recurrent state independent."""
+        policy = copy(self)
+        if self.backend == "torch":
+            policy.rnn_state = self.rnn_state.clone()
+        return policy
 
     def act(self, obs: np.ndarray) -> np.ndarray:
         if obs.shape[-1] != self.obs_dim:

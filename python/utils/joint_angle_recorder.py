@@ -4,7 +4,7 @@ import csv
 from datetime import datetime
 import math
 from pathlib import Path
-import time
+from time import perf_counter_ns
 from collections.abc import Sequence
 
 import numpy as np
@@ -19,14 +19,16 @@ class JointAngleRecorder:
         joint_names: Sequence[str],
         sample_period_s: float,
         mode: str,
+        *,
+        start_ns: int | None = None,
     ) -> None:
         self.joint_names = tuple(joint_names)
         self.sample_period_s = sample_period_s
-        self._start_time: float | None = None
-        self._last_sample_time: float | None = None
-        self._last_flush_time: float | None = None
+        self._start_ns = start_ns
+        self._last_sample_ns: int | None = None
+        self._last_flush_ns: int | None = None
         self._samples: list[tuple[float, ...]] = []
-        self._plotted_sample_count = 0
+        self._saved_plot: tuple[int, float | None] | None = None
 
         output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -41,12 +43,16 @@ class JointAngleRecorder:
     def sample_count(self) -> int:
         return len(self._samples)
 
+    @property
+    def last_time_s(self) -> float:
+        return self._samples[-1][0] if self._samples else 0.0
+
     def record(self, joint_names: Sequence[str], positions: Sequence[float]) -> bool:
         """Record complete, finite feedback at most once per sampling period."""
         if self._file.closed:
             return False
-        now = time.monotonic()
-        if self._last_sample_time is not None and now - self._last_sample_time < self.sample_period_s:
+        now_ns = perf_counter_ns()
+        if self._last_sample_ns is not None and (now_ns - self._last_sample_ns) / 1e9 < self.sample_period_s:
             return False
 
         indices = {name: index for index, name in enumerate(joint_names)}
@@ -57,25 +63,26 @@ class JointAngleRecorder:
         if not np.all(np.isfinite(angles)):
             return False
 
-        if self._start_time is None:
-            self._start_time = now
+        if self._start_ns is None:
+            self._start_ns = now_ns
         # 保留真实反馈，不做限幅或角度取模，以免掩盖异常或制造曲线跳变。
-        sample = (now - self._start_time, *angles.tolist())
+        sample = ((now_ns - self._start_ns) / 1e9, *angles.tolist())
         self._writer.writerow(sample)
         self._samples.append(sample)
-        self._last_sample_time = now
-        if self._last_flush_time is None or now - self._last_flush_time >= 1.0:
+        self._last_sample_ns = now_ns
+        if self._last_flush_ns is None or now_ns - self._last_flush_ns >= 1_000_000_000:
             self._file.flush()
-            self._last_flush_time = now
+            self._last_flush_ns = now_ns
         return True
 
-    def save_plot(self) -> Path | None:
+    def save_plot(self, *, end_time_s: float | None = None) -> Path | None:
         """Save all recorded feedback, including samples after an episode reset."""
         if not self._file.closed:
             self._file.flush()
         if not self._samples:
             return None
-        if self._plotted_sample_count == self.sample_count:
+        plot = (self.sample_count, end_time_s)
+        if self._saved_plot == plot:
             return self.png_path
 
         # 使用 Agg 画布直接写文件，不创建窗口或改变其他绘图功能的后端。
@@ -99,7 +106,9 @@ class JointAngleRecorder:
                     label=f"J{index + 1}: {name}",
                 )
             axis.set_title("Measured Joint Angles")
-            axis.set_xlabel("Elapsed time (s)")
+            axis.set_xlabel("Elapsed run time (s)")
+            if end_time_s is not None:
+                axis.set_xlim(0., end_time_s)
             axis.set_ylabel("Joint angle (rad)")
             axis.set_ylim(-2.0 * math.pi, 2.0 * math.pi)
             axis.set_yticks(ticks, tick_labels)
@@ -109,10 +118,10 @@ class JointAngleRecorder:
             figure.savefig(self.png_path, dpi=180)
         finally:
             figure.clear()
-        self._plotted_sample_count = self.sample_count
+        self._saved_plot = plot
         return self.png_path
 
-    def close(self) -> Path | None:
+    def close(self, *, end_time_s: float | None = None) -> Path | None:
         """Close the CSV before plotting so data survives a plotting failure."""
         self._file.close()
-        return self.save_plot()
+        return self.save_plot(end_time_s=end_time_s)

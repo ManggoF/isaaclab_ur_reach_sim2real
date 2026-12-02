@@ -12,6 +12,7 @@ import numpy as np
 from deploy.run_task import ArmPolicyDeployNode, parse_args
 from deploy.tests.test_visual_mouth_follow import HybridNode
 from python.utils.control_timing_recorder import ControlTimingRecorder
+from python.utils.joint_angle_recorder import JointAngleRecorder
 
 
 class VisualOnlyTest(unittest.TestCase):
@@ -27,6 +28,15 @@ class VisualOnlyTest(unittest.TestCase):
         node.episode_start_time_ns = None
         return node
 
+    @staticmethod
+    def add_timing_policy(node):
+        node.timing_policy = Mock()
+        node.timing_policy.act.return_value = np.full(6, 1000.0)
+        node.previous_timing_action = np.zeros(6)
+        node.args.action_limit = 3.0
+        node.args.action_scale_arm = 0.008
+        node.args.max_rotation_step = 0.042
+
     def test_code_switch_loads_only_the_timing_actor_and_enables_visual_subscriptions(self):
         node = HybridNode()
         node.VISUAL_ONLY_MODE = True
@@ -39,7 +49,7 @@ class VisualOnlyTest(unittest.TestCase):
             node.init_visual_follow(node.args)
             policy_class.assert_called_once_with('arm.pt', obs_dim=node.ARM_POLICY_OBS_DIM,
                                                   device='cpu', backend='torchscript')
-            self.assertIs(node.visual_timing_policy, policy_class.return_value)
+            self.assertIs(node.timing_policy, policy_class.return_value)
         self.assertIsNone(node.policy)
         self.assertIsNone(node.safety_policy)
         self.assertFalse(node.learned_safety_enabled)
@@ -54,12 +64,7 @@ class VisualOnlyTest(unittest.TestCase):
     def test_visual_timing_records_arm_inference_with_identical_motion_commands(self):
         baseline = self.direct_node()
         timed = self.direct_node()
-        timed.visual_timing_policy = Mock()
-        timed.visual_timing_policy.act.return_value = np.full(6, 1000.0)
-        timed.previous_visual_policy_action = np.zeros(6)
-        timed.args.action_limit = 3.0
-        timed.args.action_scale_arm = 0.008
-        timed.args.max_rotation_step = 0.042
+        self.add_timing_policy(timed)
 
         with TemporaryDirectory() as directory:
             recorder = ControlTimingRecorder(Path(directory), timed.control_period, 'visual_only_motion')
@@ -73,8 +78,8 @@ class VisualOnlyTest(unittest.TestCase):
                     node.tick()
             np.testing.assert_array_equal(timed.commands, baseline.commands)
             self.assertGreater(len(timed.commands), 1)
-            self.assertEqual(timed.visual_timing_policy.act.call_count, 7)
-            obs_calls = timed.visual_timing_policy.act.call_args_list
+            self.assertEqual(timed.timing_policy.act.call_count, 7)
+            obs_calls = timed.timing_policy.act.call_args_list
             self.assertEqual(obs_calls[0].args[0].shape, (timed.ARM_POLICY_OBS_DIM,))
             np.testing.assert_array_equal(obs_calls[1].args[0][46:52], np.full(6, 3.0))
             np.testing.assert_array_equal(timed.previous_arm_action, np.zeros(6))
@@ -87,6 +92,85 @@ class VisualOnlyTest(unittest.TestCase):
             self.assertEqual(len(rows), 7)
             self.assertEqual(rows[0]['interval_ms'], '')
             self.assertGreater(float(rows[1]['interval_ms']), 0.)
+
+    def test_timing_continues_through_feed_and_reset_on_the_joint_time_axis(self):
+        def run(node):
+            def tick():
+                node.tick()
+                if node.joint_angle_recorder is not None:
+                    node.joint_angle_recorder.record(node.JOINT_NAMES, node.current_joint_pos)
+
+            del node.compute_wrist_wrench_observation
+            node.wrench_filter_step = 0
+            node.wrist_wrench_filtered = np.zeros(6, dtype=np.float32)
+            node.wrist_wrench_raw = np.zeros(6, dtype=np.float32)
+            node.visual_follow_config.insert_depth = -0.008
+            tick()
+            for _ in range(60):
+                node.send_sample()
+                tick()
+                if node.fsm_state == 'VISUAL_FEED':
+                    break
+            self.assertEqual(node.fsm_state, 'VISUAL_FEED')
+            # The locked feed and withdrawal proceed with no new camera frames.
+            for _ in range(120):
+                tick()
+                if node.reset_started:
+                    break
+            self.assertTrue(node.reset_started)
+            node.wrist_wrench_raw[0] = 1.0
+            for _ in range(5):
+                tick()
+            node.current_joint_pos = node.DEFAULT_JOINT_POS.copy()
+            for _ in range(60):
+                tick()
+                if node.reset_finished:
+                    break
+            self.assertEqual(node.fsm_state, 'DONE')
+
+        baseline = self.direct_node()
+        run(baseline)
+        node = self.direct_node()
+        self.add_timing_policy(node)
+
+        def clock():
+            return node.now_ns
+
+        with (TemporaryDirectory() as directory,
+              patch('deploy.run_task.perf_counter_ns', clock),
+              patch('python.utils.joint_angle_recorder.perf_counter_ns', clock)):
+            joint = node.joint_angle_recorder = JointAngleRecorder(
+                Path(directory), node.JOINT_NAMES, node.control_period, 'motion', start_ns=clock(),
+            )
+            timing = node.control_timing_recorder = ControlTimingRecorder(
+                Path(directory), node.control_period, 'visual_only_motion', start_ns=clock(),
+            )
+            del node.save_joint_angle_curve
+            with patch.object(joint, 'close', wraps=joint.close) as close_joint, \
+                    patch.object(timing, 'save', wraps=timing.save) as save_timing:
+                run(node)
+                close_joint.assert_called_once_with(end_time_s=timing.last_time_s)
+                save_timing.assert_called_once_with(end_time_s=timing.last_time_s)
+            self.assertFalse(joint.record(node.JOINT_NAMES, node.current_joint_pos))
+            self.assertTrue(joint.png_path.is_file())
+            self.assertTrue(timing.png_path.is_file())
+            with timing.csv_path.open(newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual({row['state'] for row in rows}, {
+                'VISUAL_TRACK', 'VISUAL_FEED', 'SUCCESS_HOLD', 'SUCCESS_WITHDRAW', 'RESET',
+            })
+            self.assertEqual(rows[-1]['state'], 'RESET')
+            np.testing.assert_allclose(
+                [float(row['interval_ms']) for row in rows[1:]], node.control_period * 1000.,
+            )
+            self.assertGreater(joint.last_time_s, 0.)
+            self.assertLessEqual(timing.last_time_s - joint.last_time_s, 2 * node.control_period)
+
+        np.testing.assert_array_equal(node.commands, baseline.commands)
+        self.assertEqual(node.wrench_filter_step, baseline.wrench_filter_step)
+        np.testing.assert_array_equal(node.wrist_wrench_policy_obs, baseline.wrist_wrench_policy_obs)
+        self.assertEqual(len(node.trajectories), 2)
+        self.assertEqual(node.trajectories, baseline.trajectories)
 
     def test_switch_off_restores_policy_loading(self):
         node = HybridNode()
