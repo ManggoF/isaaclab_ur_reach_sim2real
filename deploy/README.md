@@ -552,11 +552,12 @@ Z 为开始喂入时锁定的勺心高度。当前补偿为零、深度配置 -5
 | `--follow-pose-topic` / `--follow-opening-topic` | 固定点后跟随使用的融合话题，默认 `/mouth_pose` / `/mouth_opening` |
 | `--follow-horizontal` / `--no-follow-horizontal` | 默认开启水平姿态：勺柄水平、勺面朝上，跟随可升降，喂入和撤回锁定高度 |
 | `--follow-standoff` | 基础对齐距离，纯视觉锁定喂入默认 `0.10` m 且可提前选取可见位置，其他模式默认 `0.06` m |
-| `--follow-speed` / `--follow-align-speed` | 纯视觉远段和近段的勺心速度上限，默认分别为 `0.06` 和 `0.02` m/s |
+| `--follow-speed` / `--follow-align-speed` | 纯视觉远段和近段的勺心速度上限，默认分别为 `0.08` 和 `0.02` m/s |
 | `--follow-lock-distance` / `--follow-relock-distance` | 距等待点的提前锁定范围及重新锁定的目标移动阈值，默认分别为 `0.06` 和 `0.02` m |
 | `--follow-feed-speed` | 连续喂入标称平均速度，默认 `0.025` m/s；近嘴减速、关节限速和 UR 速度缩放会延长时长 |
 | `--mouth-open-mm` / `--mouth-close-mm` | 张口确认与清除阈值，默认分别为 `8` 和 `6` mm |
 | `--control-hz` | 默认 `30` Hz |
+| `--max-joint-step` | 单次 IK 解算的关节角增量上限，默认 `4°`，命令行单位为 rad |
 | `--withdraw-distance` | 成功撤回距离，默认 `0.10` m，不能小于 `0.08` m；不改变安全加强的固定 10 cm |
 | `--wrench-bias-samples` | 默认静态采集 `30` 个样本做 tare；`0` 表示关闭 tare |
 | `--wrench-sign` | 默认 `-1`，统一实机与仿真力方向 |

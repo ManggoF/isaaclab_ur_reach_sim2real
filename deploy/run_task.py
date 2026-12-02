@@ -73,9 +73,9 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         "wrist_3_joint",
     ]
     JOINT_NAME_TO_IDX = {name: idx for idx, name in enumerate(JOINT_NAMES)}
-    # 与仿真执行器一致: 肩/肘允许20度/秒，三个腕部关节限制为15度/秒。
+    # 实机轨迹时间规划使用的关节速度上限：肩/肘 40°/s，腕部 30°/s。
     JOINT_MAX_VELOCITIES_RAD_S = np.deg2rad(
-        np.array([20.0, 20.0, 20.0, 15.0, 15.0, 15.0], dtype=np.float32)
+        np.array([40.0, 40.0, 40.0, 30.0, 30.0, 30.0], dtype=np.float32)
     )
     ARM_KINEMATIC_OBS_DIM = 52  # 观测布局: 前52维保持原有运动学、嘴部几何和历史动作顺序不变。
     WRIST_WRENCH_OBS_DIM = 6  # 力觉观测: 尾部追加三维力和三维力矩。
@@ -3050,7 +3050,8 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--action-scale-arm", type=float, default=0.008, help="Scale from policy action to delta pose, matching simulation.")
     parser.add_argument("--action-limit", type=float, default=3.0, help="Clamp policy action before filtering and scaling, matching simulation.")
     parser.add_argument("--ik-damping", type=float, default=0.05, help="DLS IK damping.")
-    parser.add_argument("--max-joint-step", type=float, default=math.radians(2.0), help="Maximum joint change per command.")
+    parser.add_argument("--max-joint-step", type=float, default=math.radians(4.0),
+                        help="Maximum joint change per IK step, in radians (default: %(default).4f).")
     parser.add_argument("--min-trajectory-duration", type=float, default=0.08, help="Minimum JointTrajectory point duration.")
     parser.add_argument("--max-cartesian-step", type=float, default=0.042, help="Vector translation guard; slightly above sqrt(3)*3*0.008 so it does not further clip valid simulation-scale actions.")
     parser.add_argument("--max-rotation-step", type=float, default=0.042, help="Vector rotation guard; slightly above sqrt(3)*3*0.008 so it does not further clip valid simulation-scale actions.")
