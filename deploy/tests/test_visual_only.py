@@ -1,5 +1,8 @@
-"""Pure visual startup and feeding without ROS connections or learned models."""
+"""Exercise visual control and policy timing without a robot connection."""
 
+import csv
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -8,6 +11,7 @@ import numpy as np
 
 from deploy.run_task import ArmPolicyDeployNode, parse_args
 from deploy.tests.test_visual_mouth_follow import HybridNode
+from python.utils.control_timing_recorder import ControlTimingRecorder
 
 
 class VisualOnlyTest(unittest.TestCase):
@@ -23,15 +27,19 @@ class VisualOnlyTest(unittest.TestCase):
         node.episode_start_time_ns = None
         return node
 
-    def test_code_switch_skips_all_model_loading_and_enables_visual_subscriptions(self):
+    def test_code_switch_loads_only_the_timing_actor_and_enables_visual_subscriptions(self):
         node = HybridNode()
         node.VISUAL_ONLY_MODE = True
         # Also override an enabled rule layer: pure visual mode uses no safety actor/rules.
         node.RULE_SAFETY_ENABLED = True
         node.create_subscription = Mock()
-        with patch('deploy.run_task.HarlArmPolicy', side_effect=AssertionError('Must not load a policy')):
-            node.load_control_policies(SimpleNamespace())
+        args = SimpleNamespace(model_path='arm.pt', device='cpu', policy_backend='torchscript')
+        with patch('deploy.run_task.HarlArmPolicy') as policy_class:
+            node.load_control_policies(args)
             node.init_visual_follow(node.args)
+            policy_class.assert_called_once_with('arm.pt', obs_dim=node.ARM_POLICY_OBS_DIM,
+                                                  device='cpu', backend='torchscript')
+            self.assertIs(node.visual_timing_policy, policy_class.return_value)
         self.assertIsNone(node.policy)
         self.assertIsNone(node.safety_policy)
         self.assertFalse(node.learned_safety_enabled)
@@ -40,6 +48,43 @@ class VisualOnlyTest(unittest.TestCase):
         self.assertFalse(node.args.visual_follow_after_fixed)
         topics = [call.args[1] for call in node.create_subscription.call_args_list]
         self.assertEqual(topics, ['/mouth_pose', '/mouth_opening'])
+
+    def test_visual_timing_records_arm_inference_with_identical_motion_commands(self):
+        baseline = self.direct_node()
+        timed = self.direct_node()
+        timed.visual_timing_policy = Mock()
+        timed.visual_timing_policy.act.return_value = np.full(6, 1000.0)
+        timed.previous_visual_policy_action = np.zeros(6)
+        timed.args.action_limit = 3.0
+        timed.args.action_scale_arm = 0.008
+        timed.args.max_rotation_step = 0.042
+
+        with TemporaryDirectory() as directory:
+            recorder = ControlTimingRecorder(Path(directory), timed.control_period, 'visual_only_motion')
+            timed.control_timing_recorder = recorder
+            for node in (baseline, timed):
+                node.follow_commands = False
+                node.live_mouth += [0., 0., 0.02]
+                node.tick()
+                for _ in range(7):
+                    node.send_sample(gap_mm=5.)
+                    node.tick()
+            np.testing.assert_array_equal(timed.commands, baseline.commands)
+            self.assertGreater(len(timed.commands), 1)
+            self.assertEqual(timed.visual_timing_policy.act.call_count, 7)
+            obs_calls = timed.visual_timing_policy.act.call_args_list
+            self.assertEqual(obs_calls[0].args[0].shape, (timed.ARM_POLICY_OBS_DIM,))
+            np.testing.assert_array_equal(obs_calls[1].args[0][46:52], np.full(6, 3.0))
+            np.testing.assert_array_equal(timed.previous_arm_action, np.zeros(6))
+
+            timed.stop_episode('TIMEOUT', 'test end', timed.last_spoon)
+            self.assertTrue(recorder.png_path.is_file())
+            with recorder.csv_path.open(newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual({row['operation'] for row in rows}, {'arm_policy'})
+            self.assertEqual(len(rows), 7)
+            self.assertEqual(rows[0]['interval_ms'], '')
+            self.assertGreater(float(rows[1]['interval_ms']), 0.)
 
     def test_switch_off_restores_policy_loading(self):
         node = HybridNode()

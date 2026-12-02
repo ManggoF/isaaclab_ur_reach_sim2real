@@ -45,7 +45,7 @@ class ArmResetNode(Node):
         self.pub = self.create_publisher(JointTrajectory, self.CMD_TOPIC, 10)
         self.timer = self.create_timer(0.1, self.step)
 
-        mode = "EXECUTE，会发布归位轨迹" if args.execute else "preview，只打印不发布；加 --execute 才会运动"
+        mode = "执行归位，会发布轨迹" if args.execute else "预览归位，仅打印目标和预计时长"
         self.get_logger().info(f"arm reset 节点已启动: {mode}")
         self.get_logger().info(f"等待 {self.STATE_TOPIC} ...")
 
@@ -88,7 +88,7 @@ class ArmResetNode(Node):
         )
 
         if not self.args.execute:
-            self.get_logger().info("preview 完成：未发布轨迹。确认无误后加 --execute。")
+            self.get_logger().info("预览完成。去掉 --dry-run 可执行归位。")
             self.sent = True
             self.shutdown_later()
             return
@@ -166,7 +166,10 @@ class ArmResetNode(Node):
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description="Reset UR5e to the policy default joint pose.")
-    parser.add_argument("--execute", action="store_true", help="Actually publish the reset trajectory. Omit for preview only.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="Publish the reset trajectory (default).")
+    mode.add_argument("--dry-run", dest="execute", action="store_false", help="Preview the reset target and duration.")
+    parser.set_defaults(execute=True)
     parser.add_argument("--max-joint-velocity", type=float, default=0.25, help="Velocity used to choose trajectory duration in rad/s.")
     parser.add_argument("--min-duration", type=float, default=4.0, help="Minimum trajectory duration in seconds.")
     parser.add_argument("--publish-repeats", type=int, default=5, help="Number of times to publish the same reset trajectory.")

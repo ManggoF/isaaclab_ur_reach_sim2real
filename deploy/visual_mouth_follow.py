@@ -31,7 +31,7 @@ class VisualFollowConfig:
     feed_tolerance: float = 0.001
     max_pose_jump: float = 0.05
     max_axis_jump_rad: float = math.radians(30.0)
-    max_travel: float = 0.25
+    max_travel: float = 0.50
     feed_motion_tolerance: float = 0.02
     feed_axis_tolerance_rad: float = math.radians(10.0)
     filter_alpha: float = 0.35
@@ -642,7 +642,7 @@ class VisualMouthFollowMixin:
             return
         self.visual_holding = False
         self.last_fsm_metrics = self.compute_fsm_metrics(spoon, quat)
-        self.compute_wrist_wrench_observation()
+        wrist_wrench_obs = self.compute_wrist_wrench_observation()
         error = float(np.linalg.norm(target - spoon))
         current_rot = R.from_quat(quat[[1, 2, 3, 0]])
         rotation_error = (goal_rot * current_rot.inv()).as_rotvec()
@@ -784,3 +784,4 @@ class VisualMouthFollowMixin:
                 or (now - self.visual_last_command_ns) * 1e-9 >= cfg.command_interval_s)):
             self.publish_joint_target(joint_target)
             self.visual_last_command_ns = now
+        self.measure_policy_during_visual_follow(ee_pos, quat, wrist_wrench_obs)

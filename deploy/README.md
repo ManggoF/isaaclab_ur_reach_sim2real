@@ -18,7 +18,7 @@ Python 环境为 `~/ros_env`。更换电脑时需要替换路径、机器人 IP�
 | [`../camera_perception_launch.sh`](../camera_perception_launch.sh) | 启动双相机识别与位姿融合；使用当前终端的 `python3` |
 | [`dual_camera_face_pose.py`](dual_camera_face_pose.py) | 通过 RealSense SDK 直接打开两台相机，识别人脸并发布嘴部位姿 |
 | [`face_pose_fusion.py`](face_pose_fusion.py) | 将两台相机的结果转换到 `base_link`，选择、过滤后发布 `/mouth_pose` |
-| [`reset_arm.py`](reset_arm.py) | 独立归位工具，默认只预览，`--execute` 才发布轨迹 |
+| [`reset_arm.py`](reset_arm.py) | 独立归位工具，默认发布归位轨迹，可用 `--dry-run` 预览 |
 | [`run_task.py`](run_task.py) | 纯视觉或 arm/safety 策略控制、任务状态机、撤回、自动归位和曲线记录 |
 | [`tests/`](tests/) | 离线测试，正常执行任务时不会加载 |
 | 外部工作区的 `my_robot/launch/dual_cam.launch.py` | 发布腕部、固定相机的标定 TF，不包含在本仓库中 |
@@ -213,7 +213,7 @@ ros2 run tf2_ros tf2_echo base_link fixed_cam_optical_frame
 初次运行或需要恢复初始姿态时，先预览：
 
 ```bash
-python3 deploy/reset_arm.py
+python3 deploy/reset_arm.py --dry-run
 ```
 
 默认目标角度依次为：
@@ -230,7 +230,7 @@ wrist_3_joint         60°
 确认当前位置到目标的关节运动路径畅通后，执行归位：
 
 ```bash
-python3 deploy/reset_arm.py --execute
+python3 deploy/reset_arm.py
 ```
 
 该工具发送关节空间归位轨迹，不包含先退出嘴部的逻辑。
@@ -255,7 +255,8 @@ python3 deploy/run_task.py
 也可以在 `deploy/` 下执行 `python3 run_task.py`，无需 `--visual-follow-after-fixed` 或 `--vision-mouth`。
 当前开关优先于这两个命令行选项。直接进入 `VISUAL_TRACK`，从当前位置跟随新鲜 `/mouth_pose`；
 未收到有效目标时保持当前位置。持续张嘴并对准后，沿用第 3.8 节的锁定喂入、保持、撤回 10 cm 和归位流程。
-不加载或运行 arm/safety actor，无需模型文件；`gslow/glat/grec` 为零，仍计算并记录几何/力觉诊断。
+运动由视觉 IK 控制。跟随时同一个 arm actor 使用实机观测做计时，输出只供计时推理的历史观测使用。
+`gslow/glat/grec` 为零，仍计算并记录几何/力觉诊断。
 关节限速、工作空间、机器人反馈、TF、超时和曲线记录保留；力/力矩保留诊断记录，视觉喂入和保持期间超限不触发提前撤回。
 纯视觉的25 cm目标移动范围以首次有效嘴位置为中心，机械臂初始位置距嘴超过25 cm不会因此被拒绝。
 目标仍需在可达工作空间内；视觉 IK 跟随不包含避障路径规划。
@@ -587,11 +588,16 @@ SAVE_FULL_SAFETY_GAIN_CURVE = True
 | --- | --- |
 | `logs/joint_angle_records/joint_angles_<时间>_<模式>.csv` | 默认自动记录六关节实际反馈，包括撤回和归位；运行中定期刷新到磁盘 |
 | 同名 `.png` | 六条曲线画在同一张图中，纵轴为 `-2π` 到 `2π` rad；结束/归位完成及 `Ctrl+C` 时生成或更新 |
+| `logs/control_timing/control_timing_<时间>_<模式>.csv` / `.png` | 保存 arm 和已启用的学习 safety 策略的推理间隔图，CSV 另保留单次调用耗时。任务结束、自动归位完成或超时及 `Ctrl+C` 时保存 |
 | `logs/safety_gain_visualization/safety_gain_curve_<时间>_<原因>.csv` / `.png` | 默认自动保存完整 `gslow`、`glat`、`grec` 和风险数据；episode 停止、自动归位结束/超时或 `Ctrl+C` 时导出 |
 | `logs/safety_gain_visualization/latest_safety_gains.png` | 定期覆盖的实时面板截图，不是完整运行曲线 |
 | `logs/wrench_records/real_wrench_<时间>_<模式>.csv` | 需要 `--debug-wrench` 才生成的额外诊断记录 |
 
 关节 CSV 保留原始实测角度，不做 `±2π` 裁剪或取模。
+图中每个点是同一策略两次 `act()` 调用开始时间的差，图例给出实测平均频率。
+虚线表示 `--control-hz` 的设定周期（默认 33.33 ms）。
+纯视觉运行也会测量 arm 策略，使用相同的 `--model-path`、`--policy-backend` 和 `--device`。
+两种模式均可使用 `--dry-run` 测量。
 完整 safety 曲线先保存在内存中；一直未进入推理、没有 safety 样本时不会导出。
 强制杀进程可能来不及绘图或导出，因此日常用 `Ctrl+C` 正常退出。
 
@@ -893,7 +899,7 @@ python3 deploy/run_task.py --vision-mouth --dry-run \
 | `[episode FAILURE]` / `[episode TIMEOUT]` 后不继续 | 当前 episode 已停止，需要处理原因、退出并重新启动；失败不会自动执行成功归位流程 |
 
 撤回中反馈超时会阻止继续确认到位或启动归位，已发送的完整轨迹仍可能由控制器执行。
-异常后先确认机械臂的实际位置，不能用独立 `reset_arm.py --execute` 跳过嘴部撤离。
+异常后先确认机械臂的实际位置，不能用独立 `reset_arm.py` 跳过嘴部撤离。
 
 ### 5.13 没有生成 CSV/曲线图，或窗口无法显示
 
