@@ -377,8 +377,11 @@ class VisualFeedAlignmentTest(unittest.TestCase):
         self.assertTrue(node.visual_feed_trajectory_sent)
         np.testing.assert_allclose(node.visual_feed_mouth, moved, atol=1e-7)
 
-    def test_motion_during_feed_withdraws_along_original_axis_before_realigning(self):
+    def dispatched_locked_feed(self, *, insert_depth=-0.008):
         node = self.stationary_node()
+        node.visual_follow_config.standoff = 0.15
+        node.visual_follow_config.insert_depth = insert_depth
+        node.live_mouth += node.mouth_axis * 0.09
         for _ in range(35):
             node.send_sample()
             self.send_wrist_head(node, node.live_mouth, gap_mm=15.)
@@ -386,8 +389,24 @@ class VisualFeedAlignmentTest(unittest.TestCase):
             if node.visual_feed_trajectory_sent:
                 break
         self.assertTrue(node.visual_feed_trajectory_sent)
+        return node
+
+    def joint_feedback_around_final_lock(self, node):
         feed = node.trajectories[0]
-        node.current_joint_pos = np.asarray(feed.points[1].positions)
+        depths = []
+        for point in feed.points:
+            node.current_joint_pos = np.asarray(point.positions)
+            spoon, _ = node.spoon_pose()
+            depths.append(float((spoon - node.visual_feed_mouth) @ node.visual_feed_axis))
+        first_locked = np.flatnonzero(np.asarray(depths) >= -0.051)[0]
+        self.assertGreater(first_locked, 0)
+        self.assertGreater(depths[first_locked - 1], -0.058)
+        return (np.asarray(feed.points[first_locked - 1].positions),
+                np.asarray(feed.points[first_locked].positions))
+
+    def test_confirmed_head_motion_just_before_minus_51_mm_withdraws_and_feeds_at_new_target(self):
+        node = self.dispatched_locked_feed()
+        node.current_joint_pos, _ = self.joint_feedback_around_final_lock(node)
         locked_axis = node.visual_feed_axis.copy()
         moved = node.live_mouth + [0., 0., 0.025]
         for _ in range(10):
@@ -408,64 +427,71 @@ class VisualFeedAlignmentTest(unittest.TestCase):
         self.assertFalse(node.visual_feed_trajectory_sent)
         np.testing.assert_allclose(node.mouth_pos, moved, atol=1e-7)
 
-    def test_head_pose_jump_near_feed_end_keeps_target_for_normal_withdrawal(self):
-        for remaining in (0.0165, 0.0483):
-            with self.subTest(remaining_mm=remaining * 1000.):
-                node = self.stationary_node()
-                node.visual_follow_config.standoff = 0.15
-                node.visual_follow_config.insert_depth = -0.008
-                node.live_mouth += node.mouth_axis * 0.09
-                for _ in range(35):
-                    node.send_sample()
-                    self.send_wrist_head(node, node.live_mouth, gap_mm=15.)
-                    node.tick()
-                    if node.visual_feed_trajectory_sent:
-                        break
-                self.assertTrue(node.visual_feed_trajectory_sent)
-                feed = node.trajectories[0]
-                target = node.visual_feed_target().copy()
-                axis = node.visual_feed_axis.copy()
-                distances = []
-                for point in feed.points:
-                    node.current_joint_pos = np.asarray(point.positions)
-                    distances.append(float((target - node.spoon_pose()[0]) @ axis))
-                distances = np.asarray(distances)
-                sample = np.flatnonzero(distances <= remaining)[0]
-                node.current_joint_pos = np.asarray(feed.points[sample].positions)
-                self.assertLessEqual(float((target - node.spoon_pose()[0]) @ axis), 0.05)
-                moved = node.live_mouth + [0., 0., 0.022]
-                for _ in range(10):
-                    self.send_wrist_head(node, moved, gap_mm=5.)
-                    node.tick()
-                self.assertTrue(node.visual_feed_final_lock)
-                self.assertIsNotNone(node.confirmed_visual_relock())
-                self.assertEqual(node.fsm_state, 'VISUAL_FEED')
-                self.assertEqual(len(node.trajectories), 1)
-                np.testing.assert_array_equal(node.visual_feed_target(), target)
+        node.follow_commands = True
+        for _ in range(240):
+            self.send_wrist_head(node, moved, gap_mm=15.)
+            node.tick()
+            if node.visual_feed_trajectory_sent:
+                break
+        self.assertTrue(node.visual_feed_trajectory_sent)
+        self.assertEqual(len(node.trajectories), 3)
+        np.testing.assert_allclose(node.visual_feed_mouth, moved, atol=1e-7)
 
-                early_sample = np.flatnonzero(distances > 0.05)[-1]
-                node.current_joint_pos = np.asarray(feed.points[early_sample].positions)
-                self.assertGreater(float((target - node.spoon_pose()[0]) @ axis), 0.05)
-                node.tick()
-                self.assertEqual(node.fsm_state, 'VISUAL_FEED')
-                self.assertEqual(len(node.trajectories), 1)
+    def test_occluded_mouth_and_unconfirmed_head_motion_keep_feeding_before_minus_51_mm(self):
+        node = self.dispatched_locked_feed()
+        node.current_joint_pos, _ = self.joint_feedback_around_final_lock(node)
+        target = node.visual_feed_target().copy()
+        for tick in range(12):
+            node.send_sample(gap_mm=45., position=node.live_mouth - node.mouth_axis * 0.09)
+            if tick == 0:
+                self.send_wrist_head(node, node.live_mouth + [0., 0., 0.025], gap_mm=5.)
+            elif tick >= 3:
+                self.send_wrist_head(node, node.live_mouth + [0., 0., 0.010], gap_mm=5.)
+            node.tick()
+        self.assertTrue(node.visual_pose_rejected)
+        self.assertFalse(node.visual_feed_final_lock)
+        self.assertIsNone(node.confirmed_visual_relock())
+        self.assertEqual(node.fsm_state, 'VISUAL_FEED')
+        self.assertEqual(len(node.trajectories), 1)
+        np.testing.assert_array_equal(node.visual_feed_target(), target)
 
-                node.current_joint_pos = np.asarray(feed.points[-1].positions)
-                for _ in range(node.SUCCESS_HOLD_STEPS_AFTER_REACHED + 12):
-                    self.send_wrist_head(node, moved, gap_mm=5.)
-                    node.tick()
-                    if node.success_withdraw_trajectory_sent:
-                        break
-                self.assertTrue(node.success_withdraw_trajectory_sent)
-                self.assertEqual(node.fsm_state, 'SUCCESS_WITHDRAW')
-                self.assertFalse(node.visual_realign_after_withdraw)
-                self.assertEqual(len(node.trajectories), 2)
-                np.testing.assert_allclose(node.success_withdraw_direction, -axis, atol=1e-7)
-                node.current_joint_pos = np.asarray(node.trajectories[-1].points[-1].positions)
-                for _ in range(node.SUCCESS_WITHDRAW_STABLE_STEPS + 2):
-                    node.tick()
-                self.assertTrue(node.reset_started)
-                self.assertEqual(node.episode_stop_reason, 'SUCCESS')
+    def test_head_motion_after_minus_51_mm_keeps_target_for_normal_withdrawal(self):
+        node = self.dispatched_locked_feed(insert_depth=0.005)
+        feed = node.trajectories[0]
+        target = node.visual_feed_target().copy()
+        axis = node.visual_feed_axis.copy()
+        early_joints, node.current_joint_pos = self.joint_feedback_around_final_lock(node)
+        moved = node.live_mouth + [0., 0., 0.022]
+        for _ in range(10):
+            self.send_wrist_head(node, moved, gap_mm=5.)
+            node.tick()
+        self.assertTrue(node.visual_feed_final_lock)
+        self.assertIsNotNone(node.confirmed_visual_relock())
+        self.assertEqual(node.fsm_state, 'VISUAL_FEED')
+        self.assertEqual(len(node.trajectories), 1)
+        np.testing.assert_array_equal(node.visual_feed_target(), target)
+
+        node.current_joint_pos = early_joints
+        node.tick()
+        self.assertEqual(node.fsm_state, 'VISUAL_FEED')
+        self.assertEqual(len(node.trajectories), 1)
+
+        node.current_joint_pos = np.asarray(feed.points[-1].positions)
+        for _ in range(node.SUCCESS_HOLD_STEPS_AFTER_REACHED + 12):
+            self.send_wrist_head(node, moved, gap_mm=5.)
+            node.tick()
+            if node.success_withdraw_trajectory_sent:
+                break
+        self.assertTrue(node.success_withdraw_trajectory_sent)
+        self.assertEqual(node.fsm_state, 'SUCCESS_WITHDRAW')
+        self.assertFalse(node.visual_realign_after_withdraw)
+        self.assertEqual(len(node.trajectories), 2)
+        np.testing.assert_allclose(node.success_withdraw_direction, -axis, atol=1e-7)
+        node.current_joint_pos = np.asarray(node.trajectories[-1].points[-1].positions)
+        for _ in range(node.SUCCESS_WITHDRAW_STABLE_STEPS + 2):
+            node.tick()
+        self.assertTrue(node.reset_started)
+        self.assertEqual(node.episode_stop_reason, 'SUCCESS')
 
 
 class WristCameraDepthTest(unittest.TestCase):

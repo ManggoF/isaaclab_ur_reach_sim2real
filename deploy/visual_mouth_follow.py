@@ -117,7 +117,7 @@ class VisualMouthFollowMixin:
     LOCK_AXIS_TOL_RAD = math.radians(5.)
     RELOCK_AXIS_RAD = math.radians(10.)
     RELOCK_CONFIRM_S = 0.20
-    FEED_FINAL_LOCK_DISTANCE_M = 0.05
+    FEED_FINAL_LOCK_DEPTH_M = -0.051
 
     def init_visual_follow(self, args):
         self.visual_follow_enabled = bool(self.visual_only_mode or args.visual_follow_after_fixed)
@@ -245,11 +245,12 @@ class VisualMouthFollowMixin:
         if self.visual_feed_final_lock or not (self.visual_feed_locked and self.visual_feed_trajectory_sent):
             return
         depth = float((spoon - self.visual_feed_mouth) @ self.visual_feed_axis)
-        remaining = self.visual_feed_insert_depth - depth
-        if depth >= 0. or remaining <= self.FEED_FINAL_LOCK_DISTANCE_M:
+        if depth >= self.FEED_FINAL_LOCK_DEPTH_M:
             self.visual_feed_final_lock = True
+            remaining = self.visual_feed_insert_depth - depth
             self.get_logger().info(
                 f'冻结本次喂入目标: 勺心相对嘴平面={depth * 1000.:.1f}mm，'
+                f'锁定阈值={self.FEED_FINAL_LOCK_DEPTH_M * 1000.:.0f}mm，'
                 f'沿锁定轴剩余 {remaining * 1000.:.1f}mm。'
             )
 
