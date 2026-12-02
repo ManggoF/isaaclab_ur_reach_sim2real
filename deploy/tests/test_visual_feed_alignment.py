@@ -72,8 +72,6 @@ class VisualFeedAlignmentTest(unittest.TestCase):
 
     def test_repeated_timer_ticks_cannot_confirm_alignment_from_one_visual_frame(self):
         node = self.stationary_node()
-        # Isolate alignment confirmation from the independent opening debounce.
-        node.update_visual_open_debounce = Mock(return_value=True)
         node.send_sample()
         for _ in range(10):
             node.tick()
@@ -91,6 +89,26 @@ class VisualFeedAlignmentTest(unittest.TestCase):
             (node.now_ns - node.visual_align_since_ns) * 1e-9,
             node.visual_follow_config.feed_align_hold_s,
         )
+
+    def test_opening_and_alignment_confirm_in_parallel_on_fresh_frames(self):
+        node = self.stationary_node()
+        cfg = node.visual_follow_config
+        cfg.open_hold_s = cfg.feed_align_hold_s = 0.20
+        for _ in range(10):
+            node.send_sample(gap_mm=5.)
+            self.send_wrist_head(node, node.live_mouth, gap_mm=5.)
+            node.tick()
+        first_open = node.now_ns
+        for _ in range(12):
+            self.send_wrist_head(node, node.live_mouth, gap_mm=15.)
+            node.tick()
+            if node.fsm_state == 'VISUAL_FEED':
+                break
+        self.assertEqual(node.fsm_state, 'VISUAL_FEED')
+        elapsed = (node.now_ns - first_open) * 1e-9
+        self.assertGreaterEqual(elapsed, 0.20)
+        self.assertLess(elapsed, 0.30)
+        self.assertGreaterEqual(node.visual_align_samples, 3)
 
     def test_wrist_finishes_alignment_before_feed_and_remains_free(self):
         node = self.stationary_node(yaw_deg=20.)
@@ -196,7 +214,7 @@ class VisualFeedAlignmentTest(unittest.TestCase):
             with self.subTest(near=near):
                 node = self.stationary_node()
                 cfg = node.visual_follow_config
-                cfg.track_speed = 0.06
+                cfg.track_speed = 0.10
                 node.live_mouth += node.mouth_axis * (0.03 if near else 0.18)
                 with patch.object(node.ik, 'joint_target_from_spoon_error',
                                   wraps=node.ik.joint_target_from_spoon_error) as ik:
@@ -217,6 +235,32 @@ class VisualFeedAlignmentTest(unittest.TestCase):
                     self.assertFalse(node.visual_holding)
                     self.assertEqual(node.fsm_state, 'VISUAL_TRACK')
                     self.assertFalse(node.visual_feed_trajectory_sent)
+
+    def test_locked_target_recovers_approach_speed_only_with_axial_clearance_and_fresh_head(self):
+        node = self.stationary_node()
+        cfg = node.visual_follow_config
+        cfg.track_speed = 0.10
+        for _ in range(10):
+            node.send_sample(gap_mm=5.)
+            self.send_wrist_head(node, node.live_mouth, gap_mm=5.)
+            node.tick()
+        self.assertIsNotNone(node.visual_head_reference)
+        ee_pos, quat = node.lookup_ee_pose()
+        forward = node.visual_alignment_target.axis
+        sideways = np.cross([0., 0., 1.], forward)
+        for direction, fresh, speed in ((-forward, True, cfg.track_speed),
+                                        (sideways, True, cfg.align_speed),
+                                        (-forward, False, cfg.align_speed)):
+            with (self.subTest(direction=direction, fresh=fresh),
+                  patch.object(node, 'lookup_ee_pose', return_value=(ee_pos + 0.15 * direction, quat)),
+                  patch.object(node.ik, 'joint_target_from_spoon_error',
+                               wraps=node.ik.joint_target_from_spoon_error) as ik):
+                if fresh:
+                    self.send_wrist_head(node, node.live_mouth, gap_mm=5.)
+                else:
+                    node.now_ns += 500_000_000
+                node.tick()
+                self.assertAlmostEqual(ik.call_args.args[5], speed * node.args.min_trajectory_duration)
 
     def test_wrist_head_motion_must_be_confirmed_before_relocking(self):
         node = self.stationary_node()
@@ -353,6 +397,7 @@ class VisualFeedAlignmentTest(unittest.TestCase):
 
     def test_small_head_movement_that_blocks_verified_opening_realigns_before_feeding(self):
         node = self.stationary_node()
+        node.live_mouth += node.mouth_axis * 0.035
         for _ in range(10):
             node.send_sample(gap_mm=5.)
             self.send_wrist_head(node, node.live_mouth, gap_mm=5.)
@@ -367,6 +412,8 @@ class VisualFeedAlignmentTest(unittest.TestCase):
             node.tick()
         np.testing.assert_allclose(node.mouth_pos, moved, atol=1e-7)
         self.assertFalse(node.visual_feed_trajectory_sent, 'The spoon still needs to align to the new target')
+        self.assertGreater(np.linalg.norm(node.last_spoon - (moved - node.mouth_axis * 0.06)),
+                           node.visual_follow_config.align_tolerance)
         self.assertEqual(node.fsm_state, 'VISUAL_TRACK')
         node.follow_commands = True
         for _ in range(200):

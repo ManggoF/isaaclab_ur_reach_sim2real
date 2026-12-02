@@ -118,7 +118,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
     VISUAL_ONLY_ANGLE_DEADBAND_DEG = 0.5  # 小于喂入姿态门槛1°，避免对准后反复微调。
     VISUAL_FEED_AXIS_TOL_DEG = 1.0  # 喂入前：实际勺轴与控制嘴轴、最新视觉嘴轴均须在此误差内。
     VISUAL_FEED_LATERAL_TOL_M = 0.002  # 喂入前横向对中容差2mm；水平模式的高度仍单独检查。
-    VISUAL_FEED_ALIGN_HOLD_S = 0.3  # 连续对齐至少0.3s且经过至少3帧新视觉数据，才允许喂入。
+    VISUAL_FEED_ALIGN_HOLD_S = 0.20  # 连续对齐且经过至少3帧新视觉数据，才允许喂入。
     VISUAL_LOCKED_STANDOFF_M = 0.10  # 纯视觉锁定喂入的基础等待距离。
     VISUAL_INSERT_DEPTH_M = -0.008  # 嘴平面前8mm；仅改变喂入终点。
     VISUAL_INSERT_DEPTH_MIN_M = -0.020  # 允许终点位于视觉嘴平面前最多 2 cm，便于缩短前送。
@@ -434,6 +434,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
                 self.get_logger().info(
                     f"近嘴对齐: 快速接近={cfg.track_speed * 1000.:.0f}mm/s, "
                     f"对齐上限={min(cfg.track_speed, cfg.align_speed) * 1000.:.0f}mm/s, "
+                    f"调姿上限={cfg.angular_speed:.2f}rad/s, "
                     f"锁定范围=距等待点{cfg.lock_distance * 1000.:.0f}mm；"
                     f"腕部相机上脸确认移动{cfg.relock_distance * 1000.:.0f}mm或转头{math.degrees(self.RELOCK_AXIS_RAD):.0f}°时更新目标。"
                 )
@@ -3012,9 +3013,11 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--follow-standoff", type=float, default=default_standoff,
                         help="Pre-feed spoon alignment distance in meters (default: %(default)g).")
     parser.add_argument("--follow-horizontal", action=argparse.BooleanOptionalAction, default=True, help="Keep spoon forward axis horizontal and bowl facing up; allow height tracking, then lock height during feeding. Use --no-follow-horizontal for the previous 3D mouth-axis behavior.")
-    parser.add_argument("--follow-speed", type=float, default=0.08, help="Visual approach Cartesian speed, in m/s.")
+    parser.add_argument("--follow-speed", type=float, default=0.10, help="Visual approach Cartesian speed, in m/s.")
     parser.add_argument("--follow-align-speed", type=float, default=VisualFollowConfig.align_speed,
                         help="Near-mouth visual alignment speed limit, in m/s.")
+    parser.add_argument("--follow-angular-speed", type=float, default=VisualFollowConfig.angular_speed,
+                        help="Visual spoon orientation correction speed limit, in rad/s.")
     parser.add_argument("--follow-lock-distance", type=float, default=VisualFollowConfig.lock_distance,
                         help="Distance from the waiting waypoint to lock a stable mouth target, in meters.")
     parser.add_argument("--follow-relock-distance", type=float, default=VisualFollowConfig.relock_distance,

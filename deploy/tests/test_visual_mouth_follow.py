@@ -756,6 +756,7 @@ class VisualMouthFollowTest(unittest.TestCase):
             ['--visual-follow-after-fixed', '--vision-mouth'],
             ['--mouth-open-mm', '5', '--mouth-close-mm', '8'],
             ['--follow-speed', 'nan'], ['--follow-insert-depth', '0.10'],
+            ['--follow-angular-speed', '0'],
             ['--visual-follow-after-fixed', '--withdraw-distance', '0.08'],
             ['--follow-mouth-offset', '0.05'],
         ]
@@ -770,7 +771,9 @@ class VisualMouthFollowTest(unittest.TestCase):
         self.assertEqual(args.follow_pose_topic, '/mouth_pose')
         self.assertEqual(args.follow_opening_topic, '/mouth_opening')
         self.assertEqual(args.follow_feed_speed, 0.025)
-        self.assertEqual((args.mouth_open_mm, args.mouth_close_mm, args.mouth_open_hold), (8., 6., 0.3))
+        self.assertEqual(args.follow_align_speed, 0.06)
+        self.assertEqual(args.follow_angular_speed, 0.20)
+        self.assertEqual((args.mouth_open_mm, args.mouth_close_mm, args.mouth_open_hold), (8., 6., 0.20))
         self.assertTrue(args.follow_horizontal)
         cfg = VisualFollowConfig.from_args(args, ArmPolicyDeployNode)
         self.assertEqual(cfg.target_offset, tuple(ArmPolicyDeployNode.VISUAL_TARGET_OFFSET_M))

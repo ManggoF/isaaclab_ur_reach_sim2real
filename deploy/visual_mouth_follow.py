@@ -19,15 +19,15 @@ class VisualFollowConfig:
     horizontal: bool = True
     locked_feed: bool = True
     track_speed: float = 0.03
-    align_speed: float = 0.02
+    align_speed: float = 0.06
     lock_distance: float = 0.06
     relock_distance: float = 0.02
     feed_speed: float = 0.025
-    angular_speed: float = 0.15
+    angular_speed: float = 0.20
     command_interval_s: float = 0.10
     open_mm: float = 8.0
     close_mm: float = 6.0
-    open_hold_s: float = 0.3
+    open_hold_s: float = 0.20
     timeout_s: float = 0.4
     fixed_tolerance: float = 0.015
     align_tolerance: float = 0.008
@@ -43,7 +43,7 @@ class VisualFollowConfig:
     angle_deadband_deg: float = 0.5
     feed_axis_tolerance_deg: float = 1.0
     feed_lateral_tolerance: float = 0.002
-    feed_align_hold_s: float = 0.3
+    feed_align_hold_s: float = 0.20
 
     @classmethod
     def from_args(cls, args, settings):
@@ -86,7 +86,7 @@ class VisualFollowConfig:
             raise ValueError('run_task.py: VISUAL_FEED_ALIGN_HOLD_S 必须在 (0, 2]s 内。')
         near_settings = {
             name: getattr(args, f'follow_{name}', getattr(cls, name))
-            for name in ('align_speed', 'lock_distance', 'relock_distance')
+            for name in ('align_speed', 'angular_speed', 'lock_distance', 'relock_distance')
         }
         for name, value in near_settings.items():
             if not math.isfinite(value) or value <= 0.:
@@ -493,7 +493,7 @@ class VisualMouthFollowMixin:
         self.visual_feed_trajectory_sent = False
         self.visual_last_command_ns = None
         self.reset_visual_open_debounce()
-        self.get_logger().info('沿原喂入轴撤回已确认，开始低速对齐新锁定目标。')
+        self.get_logger().info('沿原喂入轴撤回已确认，开始对齐新锁定目标。')
 
     def visual_wait_status(self):
         if self.visual_pose_received_count == 0:
@@ -891,9 +891,9 @@ class VisualMouthFollowMixin:
             locked = self.visual_alignment_target
             lock_mouth = locked.position + self.visual_target_offset_world(locked.axis)
             standoff = self.visual_alignment_standoff or cfg.standoff
-            at_waiting_point = np.linalg.norm(lock_mouth - locked.axis * standoff - spoon) <= cfg.align_tolerance
+            near_waiting_point = np.linalg.norm(lock_mouth - locked.axis * standoff - spoon) <= cfg.lock_distance
             relock = self.confirmed_visual_relock(
-                for_alignment=at_waiting_point and not self.visual_feed_trajectory_sent,
+                for_alignment=near_waiting_point and not self.visual_feed_trajectory_sent,
             )
             if relock is not None:
                 self.apply_visual_relock(*relock)
@@ -962,11 +962,18 @@ class VisualMouthFollowMixin:
                     locked = self.visual_alignment_target
                     axis = locked.axis
                     mouth = locked.position + self.visual_target_offset_world(axis)
-                    track_speed = min(cfg.track_speed, cfg.align_speed)
-                else:
-                    blend = float(np.clip((wait_error - cfg.lock_distance) / cfg.lock_distance, 0., 1.))
-                    near_speed = min(cfg.track_speed, cfg.align_speed)
-                    track_speed = near_speed + blend * (cfg.track_speed - near_speed)
+                    # After a retreat there can be room to approach a locked target at the far speed.
+                    # Use axial clearance and a current head pose consistent with the lock.
+                    wait_error = 0.
+                    if self.visual_head_reference is not None:
+                        head = self.visual_head_samples[-1]
+                        if (self.visual_near_stamp_fresh(head.stamp)
+                                and self.visual_poses_agree(head, self.visual_head_reference)):
+                            standoff = self.visual_alignment_standoff or cfg.standoff
+                            wait_error = float((mouth - spoon) @ axis) - standoff
+                blend = float(np.clip((wait_error - cfg.lock_distance) / cfg.lock_distance, 0., 1.))
+                near_speed = min(cfg.track_speed, cfg.align_speed)
+                track_speed = near_speed + blend * (cfg.track_speed - near_speed)
             if self.visual_alignment_target is None and max(
                     np.linalg.norm(self.visual_raw_pos - self.visual_anchor),
                     np.linalg.norm(mouth - self.visual_anchor)) > cfg.max_travel:
@@ -1021,11 +1028,11 @@ class VisualMouthFollowMixin:
                        and np.linalg.norm(rotation_error) <= angle_tolerance
                        and max(axis_error, latest_axis_error) <= axis_tolerance
                        and lateral_error <= cfg.feed_lateral_tolerance)
+            opening_detected = opening_sample is not None and self.visual_open
             alignment_confirmed = self.update_visual_alignment(
-                aligned and stable_open,
-                opening_sample[1] if self.visual_alignment_target is not None and opening_sample else None,
+                aligned and opening_detected, opening_sample[1] if opening_sample else None,
             )
-            final_alignment = stable_open and error <= cfg.align_tolerance
+            final_alignment = opening_detected and error <= cfg.align_tolerance
             if final_alignment:
                 self.get_logger().info(
                     f'喂入前最终对齐: axis_error={math.degrees(axis_error):.2f}deg, '
@@ -1036,7 +1043,8 @@ class VisualMouthFollowMixin:
                     f'spoon_axis={np.round(current_rot.apply(self.SPOON_FORWARD_AXIS_LOCAL), 4)}, '
                     f'mouth_axis={np.round(axis, 4)}', throttle_duration_sec=0.5,
                 )
-            if alignment_confirmed and (not self.visual_early_lock_enabled() or self.visual_alignment_target is not None):
+            if (stable_open and alignment_confirmed
+                    and (not self.visual_early_lock_enabled() or self.visual_alignment_target is not None)):
                 self.fsm_state = "VISUAL_FEED"
                 self.visual_feed_mouth = mouth.copy()
                 self.visual_feed_start_spoon = spoon.copy()
