@@ -58,7 +58,7 @@ class VisualPositionPriorityTest(unittest.TestCase):
                 node.tick()
                 waiting = node.live_mouth - node.mouth_axis * node.visual_follow_config.standoff
                 errors, wrists = [], []
-                for _ in range(900):
+                for _ in range(1500):
                     previous = node.current_joint_pos.copy()
                     node.send_sample(gap_mm=5.)
                     node.tick()

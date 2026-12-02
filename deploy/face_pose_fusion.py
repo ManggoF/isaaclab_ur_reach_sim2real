@@ -32,9 +32,10 @@ class PoseFusionNode(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.target_frame = 'base_link' # RL 策略观测使用的目标坐标系
         self.mouth_openings = {camera: OrderedDict() for camera in ('wrist', 'fixed')}
-        self.pending_poses = {camera: OrderedDict() for camera in ('wrist', 'fixed')}
+        self.pending_poses = {camera: OrderedDict() for camera in ('wrist', 'fixed', 'wrist_head')}
         self.camera_pose_cache = {}
         self.last_selected_key = None
+        self.last_head_stamp_ns = None
 
         # --- 2. 最近接受的目标，保持时不刷新检测时间戳 ---
         self.last_published_pose = None
@@ -48,10 +49,14 @@ class PoseFusionNode(Node):
         self.sub2 = self.create_subscription(
             PoseStamped, '/fixed_face_pose', self.pose2_callback, 10
         )
+        self.head_subscription = self.create_subscription(
+            PoseStamped, '/wrist_face_pose_node/head_pose', self.wrist_head_pose_callback, 10
+        )
         
         # --- 4. 发布最终融合后的原始嘴部位姿，供 RL 策略作为 mouth pose 观测 ---
         self.publisher = self.create_publisher(PoseStamped, '/mouth_pose', 10)
         self.opening_publisher = self.create_publisher(Vector3Stamped, '/mouth_opening', 10)
+        self.head_publisher = self.create_publisher(PoseStamped, '/wrist_head_pose', 10)
         self.opening_subs = [
             self.create_subscription(
                 Vector3Stamped, f'/{camera}_face_pose_node/mouth_opening',
@@ -94,6 +99,18 @@ class PoseFusionNode(Node):
 
     def pose2_callback(self, msg: PoseStamped):
         self.remember_pose('fixed', msg)
+
+    def wrist_head_pose_callback(self, msg: PoseStamped):
+        self.remember_pose('wrist_head', msg)
+
+    def publish_wrist_head_pose(self, now):
+        selected = self.latest_transformable_pose('wrist_head', now)
+        if selected is not None:
+            raw, transformed = selected
+            stamp = self.stamp_ns(raw)
+            if stamp != self.last_head_stamp_ns:
+                self.head_publisher.publish(transformed)
+                self.last_head_stamp_ns = stamp
 
     def remember_pose(self, camera, msg):
         history = self.pending_poses[camera]
@@ -163,6 +180,7 @@ class PoseFusionNode(Node):
         """定时器回调，执行融合逻辑"""
         
         now = self.get_clock().now()
+        self.publish_wrist_head_pose(now)
         final_pose_msg = None
         holding_last_pose = False
         cameras = {'wrist': ('wrist',), 'fixed': ('fixed',), 'auto': ('fixed', 'wrist')}[self.CAMERA_MODE]

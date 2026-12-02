@@ -61,6 +61,7 @@ class OfflineDeployNode(ArmPolicyDeployNode):
         self.success_withdraw_stable_steps = 0
         self.success_withdraw_complete = False
         self.success_withdraw_trajectory_sent = False
+        self.visual_realign_after_withdraw = False
         self.safety_strengthen_active = False
         self.withdrawal_reason = "SUCCESS"
         self.withdraw_distance_m = self.args.withdraw_distance

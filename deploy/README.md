@@ -162,27 +162,28 @@ ros2 run tf2_ros tf2_echo base_link wrist_3_link
 `tf2_echo` 持续输出，用 `Ctrl+C` 结束检查。如果 `echo --once` 一直等待，按 `Ctrl+C` 后排查对应发布者。
 不同 driver 版本可能发布 `/force_torque_sensor_broadcaster/ft_data`，见第 5.4 节的重映射方式。
 
-### 3.4 终端 C：启动双相机识别和融合
+### 3.4 终端 C：启动腕部相机识别和融合
 
 ```bash
 bash camera_perception_launch.sh
 ```
 
-正常会出现腕部、固定相机两个 MediaPipe 窗口，并发布：
+默认打开腕部相机的 MediaPipe 窗口，并发布：
 
 ```text
 /wrist_face_pose                    腕部相机坐标系下的嘴部位姿
-/fixed_face_pose                    固定相机坐标系下的嘴部位姿
 /mouth_pose                         base_link 下的嘴部位姿
+/wrist_head_pose                    base_link 下的上脸位姿，使用图像采集时刻的 TF
 /wrist_face_pose_node/mouth_dist     嘴唇开合距离（辅助观察）
-/fixed_face_pose_node/mouth_dist     嘴唇开合距离（辅助观察）
+/wrist_face_pose_node/verified_mouth_opening  通过同帧上脸深度校验的唇间向量
 ```
 
-两台设备的序列号写在 `deploy/dual_camera_face_pose.py` 的 `main()` 中：
+其他需要双相机的流程可执行 `bash camera_perception_launch.sh --with-fixed-camera`。设备序列号在
+`deploy/dual_camera_face_pose.py` 的 `main()` 中：
 
 ```python
-WRIST_CAM_SN = "335122270893"
-FIXED_CAM_SN = "043322071261"
+wrist_serial = '335122270893'
+fixed_serial = '043322071261'
 ```
 
 更换相机后用 `rs-enumerate-devices` 查询序列号，再修改这两个值。
@@ -258,9 +259,23 @@ python3 deploy/run_task.py
 运动由视觉 IK 控制。跟随时同一个 arm actor 使用实机观测做计时，输出只供计时推理的历史观测使用。
 `gslow/glat/grec` 为零，仍计算并记录几何/力觉诊断。
 关节限速、工作空间、机器人反馈、TF、超时和曲线记录保留；力/力矩保留诊断记录，视觉喂入和保持期间超限不触发提前撤回。
-纯视觉的25 cm目标移动范围以首次有效嘴位置为中心，机械臂初始位置距嘴超过25 cm不会因此被拒绝。
+纯视觉目标移动范围默认以首次有效嘴位置为中心、半径 50 cm。
 目标仍需在可达工作空间内；视觉 IK 跟随不包含避障路径规划。
-你当前设置的 `VISUAL_INSERT_DEPTH_M=-0.008`、零目标偏置及锁定喂入模式不受这个开关影响。
+当前喂入深度为嘴平面前 8 mm，勺心高度采用向下 20 mm 的视觉补偿。
+
+快速版纯视觉模式默认以 0.06 m/s 的标称上限接近。距嘴前等待点 12 cm 时开始降速，
+进入 6 cm 范围后以 0.02 m/s 的标称上限对齐，并锁定稳定的嘴部位置和方向。
+纯视觉锁定喂入的基础等待点位于嘴前 10 cm。进入锁定范围后，若腕部相机能稳定确认开口，
+可以采用当时较远的轴向距离作为等待点，以当前深度完成侧向、高度和姿态对齐。
+喂入起步时再用新鲜开口样本确认，然后沿锁定嘴轴一次下发到嘴平面前 8 mm 的直线轨迹。
+任务日志的 `standoff` 显示本次采用的等待距离。
+腕部相机以眼角和鼻尖的三维点追踪头部。若头部运动使目标移动至少 2 cm 或转向至少 10°，
+在至少 0.20 s 的稳定观测确认后重新锁定，并重新验证开口和对齐。
+若前送轨迹已经下发，沿原轴撤出并确认到位后，再低速对齐新目标。
+喂入前使用同一帧的上脸位姿和有效开口。腕部相机从上下外唇的多个位置验证人脸表面，
+再用共同深度换算内唇间距。唇部深度不足时，使用彩色图中至少两处可见、无前景遮挡的
+开口断面和同帧上脸深度换算。两条消息按图像时间戳配对。近嘴时任务日志同时显示
+`opening_raw`、实际参与判断的 `opening_used` 和等待原因。
 
 当 `VISUAL_ONLY_MODE=True`、不带 `--visual-follow-after-fixed` 且
 `VISUAL_ONLY_POSITION_PRIORITY=True` 时，第五关节 `wrist_2_joint` 可以在 ±2π 范围内调整，
@@ -384,7 +399,7 @@ python3 deploy/run_task.py --visual-follow-after-fixed --dry-run --debug-obs --d
    标称跟随速度 0.03 m/s，接收视觉数据后低通处理；运动指令至多约 10 Hz 更新，
    避免 30 Hz 连续重发导致控制器的轨迹时钟反复重启。仍保留关节限速和工作空间检查。
 3. **最终对齐 → VISUAL_FEED**：最终对齐仍属于 `VISUAL_TRACK`，日志显示 `喂入前最终对齐`。
-   同一台相机的位姿和开口数据匹配、新鲜，开口达到 10 mm 并持续至少 0.3 秒后，
+   同一台相机的位姿和开口数据匹配、新鲜，开口达到 8 mm 并持续至少 0.3 秒后，
    还须勺心距等待目标不超过 8 mm、高度误差不超过 3 mm、水平姿态误差不超过 1°、
    实际勺轴与平滑后的控制嘴轴以及最新 `/mouth_pose` 嘴轴均相差不超过 1°、
    横向对中偏差不超过 2 mm，且机器人稳定。水平模式的嘴轴指水平投影，高度另行检查。
@@ -394,8 +409,8 @@ python3 deploy/run_task.py --visual-follow-after-fixed --dry-run --debug-obs --d
    默认开启锁定模式：之后到喂入、保持完成期间，视觉开口/位姿仅接收，遮挡、过期、跳变、闭嘴读数或头部位移不改变目标，也不触发中止。
    从实际对齐位置沿锁定嘴轴一次下发完整连续直线轨迹，保持实际对齐姿态，
    不在前送时同时旋转手腕或横移追赶嘴中心。小于 2 mm 的剩余横向偏差保留在整条直线上。
-   勺心目标深度为视觉嘴平面前 8 mm（当前 `VISUAL_INSERT_DEPTH_M=-0.008`，偏置为零），喂入全程保持锁定高度；从嘴前 60 mm 出发时，
-   总行程约 52 mm。标称平均速度默认 0.03 m/s，只有整段起点和终点速度为零，
+   勺心目标深度为视觉嘴平面前 8 mm（当前 `VISUAL_INSERT_DEPTH_M=-0.008`），喂入全程保持向下补偿后的锁定高度；从嘴前 60 mm 出发时，
+   总行程约 52 mm。标称平均速度默认 0.025 m/s，只有整段起点和终点速度为零，
    途中不重发短轨迹。近嘴减速预先写入轨迹时间：学习 safety 使用路径上几何风险对应的
    最大减速增益，规则 safety 使用近嘴减速上界；实际时长还受关节限速和 UR 速度缩放影响。
    执行中继续记录 safety 风险和增益，并监测喂入中止条件。
@@ -461,28 +476,28 @@ UR 话题的 `54` 会按 `0.54` 计算；整个流程仍受 episode 超时/步�
 ```bash
 python3 deploy/run_task.py --visual-follow-after-fixed \
   --follow-standoff 0.06 \
-  --mouth-open-mm 10 --mouth-close-mm 8 --mouth-open-hold 0.3 \
-  --follow-speed 0.03 --follow-feed-speed 0.03
+  --mouth-open-mm 8 --mouth-close-mm 6 --mouth-open-hold 0.3 \
+  --follow-speed 0.03 --follow-feed-speed 0.025
 ```
 
 喂入深度直接在 `deploy/run_task.py` 的 `ArmPolicyDeployNode` 配置区修改，
 单位均为米，保存后重新运行即可：
 
 ```python
-VISUAL_INSERT_DEPTH_M = -0.005  # 当前配置：视觉嘴平面前 5 mm，比 +0.005 少前送 1 cm
+VISUAL_INSERT_DEPTH_M = -0.008  # 视觉嘴平面前 8 mm
 VISUAL_INSERT_DEPTH_MIN_M = -0.020
 VISUAL_INSERT_DEPTH_MAX_M = 0.080
 VISUAL_FEED_LOCKED_MODE = True  # 张嘴对准后锁定目标，遮挡不打断喂入及保持
-VISUAL_TARGET_OFFSET_M = (0.000, 0.000, 0.000)  # 保持全零，不通过偏置补偿深度
+VISUAL_TARGET_OFFSET_M = (0.000, 0.000, -0.020)  # 向下补偿 20 mm
 ```
 
 | 配置 | 含义 |
 | --- | --- |
-| `VISUAL_INSERT_DEPTH_M` | 相对视觉嘴平面的有符号终点，当前 -5 mm，范围 -20～80 mm；正值向嘴内、0 在平面上、负值在平面前。只改变喂入终点 |
+| `VISUAL_INSERT_DEPTH_M` | 相对视觉嘴平面的有符号终点，当前 -8 mm，范围 -20～80 mm；正值向嘴内、0 在平面上、负值在平面前。只改变喂入终点 |
 | `VISUAL_INSERT_DEPTH_MIN_M` | 终点下限 -20 mm，允许缩短前送；默认等待点仍在视觉嘴平面前 60 mm |
 | `VISUAL_INSERT_DEPTH_MAX_M` | 喂入深度配置上限 80 mm，配合至少 100 mm 撤回，归位前先退出嘴平面 |
 | `VISUAL_FEED_LOCKED_MODE` | 默认 `True`；喂入与保持使用锁定目标，后续视觉遮挡/读数不触发中止。`False` 恢复原视觉中止逻辑 |
-| `VISUAL_TARGET_OFFSET_M` | 旧三维目标补偿；当前保持全零。第一项为前向、第二项为本人左侧、第三项为向上 |
+| `VISUAL_TARGET_OFFSET_M` | 三维目标补偿，按前向、本人左侧、向上排列，单位为米。当前沿竖直方向下调 20 mm |
 
 只调整 `VISUAL_INSERT_DEPTH_M`：数值越小，喂入越浅；数值越大，喂入越深，不改变跟随等待位置、锁定高度或姿态。
 例如 `+0.005` 到 `-0.005` 少前送 10 mm；`-0.005` 到 `-0.010` 再少前送 5 mm。
@@ -535,7 +550,11 @@ Z 为开始喂入时锁定的勺心高度。当前补偿为零、深度配置 -5
 | `--mouth-topic` | 默认 `/mouth_pose`，消息类型 `geometry_msgs/msg/PoseStamped` |
 | `--follow-pose-topic` / `--follow-opening-topic` | 固定点后跟随使用的融合话题，默认 `/mouth_pose` / `/mouth_opening` |
 | `--follow-horizontal` / `--no-follow-horizontal` | 默认开启水平姿态：勺柄水平、勺面朝上，跟随可升降，喂入和撤回锁定高度 |
-| `--follow-feed-speed` | 连续喂入标称平均速度，默认 `0.03` m/s；近嘴减速、关节限速和 UR 速度缩放会延长时长 |
+| `--follow-standoff` | 基础对齐距离，纯视觉锁定喂入默认 `0.10` m 且可提前选取可见位置，其他模式默认 `0.06` m |
+| `--follow-speed` / `--follow-align-speed` | 纯视觉远段和近段的勺心速度上限，默认分别为 `0.06` 和 `0.02` m/s |
+| `--follow-lock-distance` / `--follow-relock-distance` | 距等待点的提前锁定范围及重新锁定的目标移动阈值，默认分别为 `0.06` 和 `0.02` m |
+| `--follow-feed-speed` | 连续喂入标称平均速度，默认 `0.025` m/s；近嘴减速、关节限速和 UR 速度缩放会延长时长 |
+| `--mouth-open-mm` / `--mouth-close-mm` | 张口确认与清除阈值，默认分别为 `8` 和 `6` mm |
 | `--control-hz` | 默认 `30` Hz |
 | `--withdraw-distance` | 成功撤回距离，默认 `0.10` m，不能小于 `0.08` m；不改变安全加强的固定 10 cm |
 | `--wrench-bias-samples` | 默认静态采集 `30` 个样本做 tare；`0` 表示关闭 tare |
@@ -562,7 +581,7 @@ VISUAL_INSERT_DEPTH_M = -0.008
 VISUAL_INSERT_DEPTH_MIN_M = -0.020
 VISUAL_INSERT_DEPTH_MAX_M = 0.080
 VISUAL_FEED_LOCKED_MODE = True
-VISUAL_TARGET_OFFSET_M = (0.000, 0.000, 0.000)  # 保持全零，单位 m
+VISUAL_TARGET_OFFSET_M = (0.000, 0.000, -0.020)  # 向下补偿 20 mm
 safety_strenthen = True       # 安全加强：有效 grec 触发后，撤回 10 cm 再归位
 safety_grec_force_one = False # False：记录原有效安全增益；True：接管期间记录 grec=1
 SUCCESS_WITHDRAW_SPEED_M_S = 0.05  # 标称平均撤回速度，0.10/0.05 = 2 秒

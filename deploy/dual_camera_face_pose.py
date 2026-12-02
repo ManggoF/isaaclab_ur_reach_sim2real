@@ -1,3 +1,5 @@
+import sys
+
 import cv2
 import mediapipe as mp
 import numpy as np
@@ -13,6 +15,10 @@ from geometry_msgs.msg import PoseStamped, Vector3Stamped
 from scipy.spatial.transform import Rotation as R
 
 class FacePosePublisher(Node):
+    UPPER_LIP_SUPPORT = (37, 0, 267)
+    LOWER_LIP_SUPPORT = (84, 17, 314)
+    INNER_LIP_SECTIONS = ((80, 88), (81, 178), (82, 87), (13, 14), (312, 317), (311, 402), (310, 318))
+
     def __init__(self, node_name, camera_frame_id, publish_topic, serial_number):
         # 节点名称必须在初始化时传递
         super().__init__(node_name)
@@ -28,6 +34,12 @@ class FacePosePublisher(Node):
         # 话题名: /{node_name}/mouth_dist
         self.mouth_dist_publisher_ = self.create_publisher(Float32, f'/{node_name}/mouth_dist', 10)
         self.mouth_opening_publisher_ = self.create_publisher(Vector3Stamped, f'/{node_name}/mouth_opening', 10)
+        self.head_publisher = None
+        if camera_frame_id == 'wrist_cam_optical_frame':
+            self.head_publisher = self.create_publisher(PoseStamped, f'/{node_name}/head_pose', 10)
+            self.verified_opening_publisher = self.create_publisher(
+                Vector3Stamped, f'/{node_name}/verified_mouth_opening', 10
+            )
         # 【新增】用于存储最新的图像给主线程显示
         self.latest_image = None
         
@@ -98,6 +110,174 @@ class FacePosePublisher(Node):
                                   min_tracking_confidence=0.8)
         self.mp_drawing = mp.solutions.drawing_utils
         
+    def depth_patch_point(self, depth_image, uv):
+        u, v = map(round, uv)
+        height, width = depth_image.shape
+        if not (2 <= u < width - 2 and 2 <= v < height - 2):
+            return None
+        patch = depth_image[v - 2:v + 3, u - 2:u + 3]
+        valid = patch[patch > 0]
+        if valid.size < 13:
+            return None
+        low, depth, high = np.percentile(valid, [25, 50, 75]) * self.depth_scale
+        if high - low > 0.02:
+            return None
+        return np.asarray(rs.rs2_deproject_pixel_to_point(self.intr, [float(u), float(v)], float(depth)))
+
+    def upper_face_pose(self, depth_image, landmarks, pixel_coordinates):
+        """Measure a rigid head reference from the outer eye corners and nose tip."""
+        points = []
+        for index in (33, 263, 1):
+            point = self.depth_patch_point(depth_image, pixel_coordinates(landmarks[index]))
+            if point is None:
+                return None
+            points.append(point)
+        points = np.asarray(points)
+        left, right, nose = points
+        center = (left + right) * 0.5
+        x = right - left
+        eye_distance = np.linalg.norm(x)
+        if not 0.055 <= eye_distance <= 0.135:
+            return None
+        x /= eye_distance
+        y = nose - center
+        y -= (y @ x) * x
+        nose_distance = np.linalg.norm(y)
+        if not 0.018 <= nose_distance <= 0.080:
+            return None
+        y /= nose_distance
+        rotation = R.from_matrix(np.column_stack((x, y, np.cross(x, y))))
+        return center, rotation, points[:, 2]
+
+    @staticmethod
+    def lip_point_matches_upper_face(point, head):
+        center, rotation, depths = head
+        x, y, z = rotation.inv().apply(point - center)
+        return (abs(x) <= 0.045 and 0.012 <= y <= 0.125 and abs(z) <= 0.05
+                and float(np.min(depths)) - 0.025 <= point[2] <= float(np.max(depths)) + 0.04)
+
+    def lip_surface_depth(self, depth_image, pixels, indices, head):
+        depths = []
+        for index in indices:
+            point = self.depth_patch_point(depth_image, pixels(index))
+            if point is not None and self.lip_point_matches_upper_face(point, head):
+                depths.append(point[2])
+        if len(depths) < 2:
+            return None
+        depths.sort()
+        pairs = list(zip(depths, depths[1:]))
+        near, far = min(pairs, key=lambda pair: pair[1] - pair[0])
+        return (near + far) * 0.5 if far - near <= 0.025 else None
+
+    def verified_lip_separation(self, depth_image, pixels, head):
+        """Validate both lips on face surfaces and measure the gap at a common depth."""
+        if head is None:
+            return None, '缺少同帧上脸深度'
+        top_depth = self.lip_surface_depth(depth_image, pixels, self.UPPER_LIP_SUPPORT, head)
+        bottom_depth = self.lip_surface_depth(depth_image, pixels, self.LOWER_LIP_SUPPORT, head)
+        if top_depth is None or bottom_depth is None:
+            return None, '上唇或下唇缺少一致的人脸深度'
+        if abs(top_depth - bottom_depth) > 0.035:
+            return None, '上下唇支撑面的深度相差过大'
+        top = np.asarray(pixels(self.TOP_LIP_IDX), dtype=float)
+        bottom = np.asarray(pixels(self.BOTTOM_LIP_IDX), dtype=float)
+        outer = np.asarray(pixels(17), dtype=float) - pixels(0)
+        height, width = depth_image.shape
+        if not (np.all(top >= 0) and np.all(bottom >= 0)
+                and np.all(top < [width, height]) and np.all(bottom < [width, height])):
+            return None, '内唇关键点超出图像'
+        outer_norm = np.linalg.norm(outer)
+        if outer_norm < 1.:
+            return None, '外唇关键点重合'
+        direction = outer / outer_norm
+        gap_pixels = float(np.clip((bottom - top) @ direction, 0., outer_norm))
+        center = (top + bottom) * 0.5
+        depth = (top_depth + bottom_depth) * 0.5
+        center_point = np.asarray(rs.rs2_deproject_pixel_to_point(self.intr, center.tolist(), depth))
+        if not self.lip_point_matches_upper_face(center_point, head):
+            return None, '内唇位置与上脸不一致'
+        return self.lip_gap_at_depth(center, direction, gap_pixels, depth), ''
+
+    def lip_gap_at_depth(self, center, direction, gap_pixels, depth):
+        start = np.asarray(rs.rs2_deproject_pixel_to_point(
+            self.intr, (center - direction * gap_pixels * 0.5).tolist(), depth
+        ))
+        end = np.asarray(rs.rs2_deproject_pixel_to_point(
+            self.intr, (center + direction * gap_pixels * 0.5).tolist(), depth
+        ))
+        return end - start
+
+    def visible_rgb_lip_separation(self, image_rgb, depth_image, pixels, head):
+        """Measure visible opening sections when aligned depth is missing on the lips."""
+        outer = np.asarray(pixels(17), dtype=float) - pixels(0)
+        outer_height = np.linalg.norm(outer)
+        if not math.isfinite(outer_height) or outer_height < 1.:
+            return None
+        direction = outer / outer_height
+        _, _, face_depths = head
+        # The nearer upper-face surface gives a conservative pixel-to-meter scale.
+        depth = float(np.min(face_depths))
+        foreground_limit = (depth - 0.025) / self.depth_scale
+        face_far_limit = (float(np.max(face_depths)) + 0.04) / self.depth_scale
+        height, width = depth_image.shape
+        visible = []
+        offsets = np.array([-0.70, -0.22, 0., 0.22, 0.70])
+
+        for upper, lower in self.INNER_LIP_SECTIONS:
+            top = np.asarray(pixels(upper), dtype=float)
+            bottom = np.asarray(pixels(lower), dtype=float)
+            gap_pixels = float((bottom - top) @ direction)
+            if not 5. <= gap_pixels <= outer_height:
+                continue
+            center = (top + bottom) * 0.5
+            center_point = np.asarray(rs.rs2_deproject_pixel_to_point(self.intr, center.tolist(), depth))
+            if not self.lip_point_matches_upper_face(center_point, head):
+                continue
+            # Sample across the actual inner lip landmarks. The two outer
+            # samples are on the lips, with three more within the aperture.
+            coords = np.rint(center + offsets[:, None] * (bottom - top)).astype(int)
+            if np.any(coords < 1) or np.any(coords >= [width - 1, height - 1]):
+                continue
+            depths = np.array([depth_image[v - 1:v + 2, u - 1:u + 2] for u, v in coords])
+            edges = depths[[0, -1]]
+            face_returns = edges[(edges >= foreground_limit) & (edges <= face_far_limit)]
+            if face_returns.size < 3:
+                continue
+            local_foreground_limit = max(foreground_limit, float(np.median(face_returns)) - 0.018 / self.depth_scale)
+            foreground = (depths > 0) & (depths < local_foreground_limit)
+            if np.any(np.count_nonzero(foreground, axis=(1, 2)) >= 3):
+                continue
+            colors = np.array([image_rgb[v - 1:v + 2, u - 1:u + 2] for u, v in coords])
+            luminance = np.median(colors @ [0.299, 0.587, 0.114], axis=(1, 2))
+            edge_light = min(luminance[0], luminance[-1])
+            if np.count_nonzero(luminance[1:-1] <= edge_light - max(10., edge_light * 0.15)) < 2:
+                continue
+            visible.append((gap_pixels, center))
+
+        # Require independent visible sections. Use the smaller gap of the
+        # confirming sections so one exaggerated landmark pair cannot open the gate.
+        visible.sort(key=lambda section: section[0], reverse=True)
+        for i, (gap_pixels, center) in enumerate(visible):
+            if any(np.linalg.norm(center - other) >= 4. for _, other in visible[:i]):
+                return self.lip_gap_at_depth(center, direction, gap_pixels, depth)
+        return None
+
+    def opening_message(self, separation, acquisition_stamp):
+        opening = Vector3Stamped()
+        opening.header.stamp = acquisition_stamp
+        opening.header.frame_id = self.camera_frame_id
+        opening.vector.x, opening.vector.y, opening.vector.z = map(float, separation)
+        return opening
+
+    def publish_camera_pose(self, publisher, position, rotation, acquisition_stamp):
+        msg = PoseStamped()
+        msg.header.stamp = acquisition_stamp
+        msg.header.frame_id = self.camera_frame_id
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = map(float, position)
+        q = msg.pose.orientation
+        q.x, q.y, q.z, q.w = map(float, rotation.as_quat())
+        publisher.publish(msg)
+
     def timer_callback(self):
         """代替 run_loop 中的一次循环迭代"""
         
@@ -175,154 +355,69 @@ class FacePosePublisher(Node):
                     for idx in self.model_points_indices
                 ], dtype=np.float64)
 
-                (success, rotation_vector, tvec_for_vis) = cv2.solvePnP(
+                success, rotation_vector, _ = cv2.solvePnP(
                     self.model_points_3d, image_points_2d_orig, self.camera_matrix, self.dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
                 )
 
-                if not success:
-                    continue
-                    
-                rotation_vector = np.array([rotation_vector[0], rotation_vector[1], rotation_vector[2]])
-                rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
+                head = None
+                if self.head_publisher is not None:
+                    head = self.upper_face_pose(depth_image, face_landmarks.landmark, get_orig_uv)
+                    if head is not None:
+                        self.publish_camera_pose(self.head_publisher, head[0], head[1], acquisition_stamp)
 
-                # --- 步骤 2: 使用深度相机获取精确的位置 (Position) ---
-                mouth_points_2d = [ (int(face_landmarks.landmark[idx].x * img_w), int(face_landmarks.landmark[idx].y * img_h)) for idx in self.mouth_indices ]
-                mouth_center_2d = np.mean(mouth_points_2d, axis=0).astype(int)
-                
-                mouth_center_2d[0] = np.clip(mouth_center_2d[0], 0, img_w - 1)
-                mouth_center_2d[1] = np.clip(mouth_center_2d[1], 0, img_h - 1)
-                
-                # depth = depth_frame.get_distance(mouth_center_2d[0], mouth_center_2d[1])
-                # 改为这一行（从旋转后的数组取值，并从mm转换为m）：depth = depth_image[mouth_center_2d[1], mouth_center_2d[0]] * self.depth_scale
-                # if is_wrist_cam:
-                #     # 180度映射逻辑: 原始 = 宽/高 - 旋转后
-                #     u = int(round(img_w - mouth_center_2d[0]))
-                #     v = int(round(img_h - mouth_center_2d[1]))
-                # else:
-                u = int(round(mouth_center_2d[0]))
-                v = int(round(mouth_center_2d[1]))
-                # 1. 确保计算出来的 2D 坐标是整数
+                mouth_pixels = [get_orig_uv(face_landmarks.landmark[i]) for i in self.mouth_indices]
+                u, v = np.clip(np.mean(np.asarray(mouth_pixels).astype(int), axis=0).astype(int),
+                               [0, 0], [img_w - 1, img_h - 1])
+                depth = float(depth_image[v, u] * self.depth_scale)
+                have_mouth_pose = success and depth > 0
+                raw_gap_mm = None
+                if have_mouth_pose:
+                    lips = []
+                    for index in (self.TOP_LIP_IDX, self.BOTTOM_LIP_IDX):
+                        lu, lv = np.clip(np.asarray(get_orig_uv(face_landmarks.landmark[index])).astype(int),
+                                         [0, 0], [img_w - 1, img_h - 1])
+                        lip_depth = float(depth_image[lv, lu] * self.depth_scale)
+                        if lip_depth <= 0:
+                            break
+                        lips.append(np.asarray(rs.rs2_deproject_pixel_to_point(
+                            self.intr, [float(lu), float(lv)], lip_depth
+                        )))
+                    if len(lips) == 2:
+                        top, bottom = lips
+                        separation = bottom - top
+                        raw_gap_mm = float(np.linalg.norm(separation) * 1000.)
+                        self.mouth_dist_publisher_.publish(Float32(data=raw_gap_mm))
+                        self.mouth_opening_publisher_.publish(self.opening_message(separation, acquisition_stamp))
+                        self.get_logger().info(
+                            f'[{self.get_name()}] Mouth Dist (3D): {raw_gap_mm:.2f} mm',
+                            throttle_duration_sec=0.5,
+                        )
+                if self.head_publisher is not None:
+                    def pixels(index):
+                        return get_orig_uv(face_landmarks.landmark[index])
 
-                # 2. 将坐标强制限制在相机内参允许的范围内
-                u = max(0, min(u, self.intr.width - 1)) # RealSense 内参定义的范围通常是 [0, width-1] 和 [0, height-1]
-                v = max(0, min(v, self.intr.height - 1)) # 注意：一定要使用 self.intr.width 和 self.intr.height，这是 SDK 最认可的边界
-
-                # 3. 从未旋转的深度图中取值
-                depth = depth_image[v, u] * self.depth_scale
-                
-                if depth > 0:
-                    pos_in_camera_frame = rs.rs2_deproject_pixel_to_point(
-                        self.intr, [float(u), float(v)], depth
-                    )
-                    # # --- 2. 手动按针孔相机模型公式计算 ---
-                    # # 公式: x = (u - ppx) * Z / fx
-                    # manual_x = (float(u) - self.intr.ppx) * depth / self.intr.fx
-                    # manual_y = (float(v) - self.intr.ppy) * depth / self.intr.fy
-                    # manual_z = depth
-                    
-                    # # --- 3. 打印对比调试信息 ---
-                    # # 如果两者差异巨大，说明 SDK 函数对 D405 的解析有问题
-                    # self.get_logger().info(
-                    #     f"\n[{self.get_name()}] 坐标计算对比:\n"
-                    #     f"  - 像素坐标 (u, v): ({u}, {v})\n"
-                    #     f"  - 深度 (Z): {depth:.4f}m\n"
-                    #     f"  - SDK 计算结果: X={pos_in_camera_frame[0]:.4f}, Y={pos_in_camera_frame[1]:.4f}\n"
-                    #     f"  - 手动公式结果: X={manual_x:.4f}, Y={manual_y:.4f}\n"
-                    #     f"  - 当前内参: fx={self.intr.fx:.2f}, ppx={self.intr.ppx:.2f}"
-                    # )
-                    
-                    # -----------------------------------------------------------------
-                    # 【计算并发布嘴唇垂直距离】（3D 物理距离，单位：毫米）
-                    # 1. 计算像素坐标并强制限制边界 (使用 numpy clip)
-                    # 【计算并发布嘴唇垂直距离】（同样映射回原始图计算）
-                    def get_orig_uv(landmark_idx):
-                        curr_u = face_landmarks.landmark[landmark_idx].x * img_w
-                        curr_v = face_landmarks.landmark[landmark_idx].y * img_h
-                        # if is_wrist_cam:
-                        #     return int(img_w - curr_u), int(img_h - curr_v)
-                        return int(curr_u), int(curr_v)
-
-                    u_top, v_top = get_orig_uv(self.TOP_LIP_IDX)
-                    u_bot, v_bot = get_orig_uv(self.BOTTOM_LIP_IDX)
-
-                    # 边界检查
-                    u_top, v_top = np.clip(u_top, 0, img_w-1), np.clip(v_top, 0, img_h-1)
-                    u_bot, v_bot = np.clip(u_bot, 0, img_w-1), np.clip(v_bot, 0, img_h-1)
-
-                    # 2. 从原始深度图取深度
-                    d_top = depth_image[v_top, u_top] * self.depth_scale
-                    d_bottom = depth_image[v_bot, u_bot] * self.depth_scale
-
-                    if d_top > 0 and d_bottom > 0:
-                        # 3. 反投影到 3D 空间
-                        # 确保传入的是 float 列表且坐标在合法范围内
-                        pos_top = rs.rs2_deproject_pixel_to_point(self.intr, [float(u_top), float(v_top)], d_top)
-                        pos_bottom = rs.rs2_deproject_pixel_to_point(self.intr, [float(u_bot), float(v_bot)], d_bottom)
-
-                        # 计算 3D 欧氏距离，并转换为毫米
-                        vertical_dist_mm = np.linalg.norm(np.array(pos_top) - np.array(pos_bottom)) * 1000.0
-
-                        mouth_msg = Float32()
-                        mouth_msg.data = vertical_dist_mm
-                        self.mouth_dist_publisher_.publish(mouth_msg)
-                        opening = Vector3Stamped()
-                        opening.header.stamp = acquisition_stamp
-                        opening.header.frame_id = self.camera_frame_id
-                        separation = np.array(pos_bottom) - np.array(pos_top)
-                        opening.vector.x, opening.vector.y, opening.vector.z = map(float, separation)
-                        self.mouth_opening_publisher_.publish(opening)
-                        self.get_logger().info(f"[{self.get_name()}] Mouth Dist (3D): {vertical_dist_mm:.2f} mm", throttle_duration_sec=0.5)
-                    # -----------------------------------------------------------------
-                    
-                    # --- 步骤 3: 组合位姿，并以 PoseStamped 格式发布 ---
-                    rotation_vector_final, _ = cv2.Rodrigues(rotation_matrix)
-                    pose_msg = PoseStamped()
-                    pose_msg.header.stamp = acquisition_stamp
-                    
-                    pose_msg.header.frame_id = self.camera_frame_id 
-                    
-                    pose_msg.pose.position.x = pos_in_camera_frame[0]
-                    pose_msg.pose.position.y = pos_in_camera_frame[1]
-                    pose_msg.pose.position.z = pos_in_camera_frame[2]
-                    
-                    r = R.from_rotvec(rotation_vector_final.flatten())
-                    quat = r.as_quat() # [x, y, z, w]
-                    
-                    pose_msg.pose.orientation.x = quat[0]
-                    pose_msg.pose.orientation.y = quat[1]
-                    pose_msg.pose.orientation.z = quat[2]
-                    pose_msg.pose.orientation.w = quat[3]
-
-                    # --- 步骤 4: 发布最终的位姿指令 ---
-                    self.publisher_.publish(pose_msg)
+                    verified, reason = self.verified_lip_separation(depth_image, pixels, head)
+                    source = '唇部深度'
+                    if verified is None and head is not None:
+                        verified = self.visible_rgb_lip_separation(image_rgb, depth_image, pixels, head)
+                        source = '彩色图可见开口'
+                        if verified is None:
+                            reason += '，彩色图未确认可见开口'
+                    if verified is not None:
+                        self.verified_opening_publisher.publish(self.opening_message(verified, acquisition_stamp))
+                        reason = f'validated={np.linalg.norm(verified) * 1000.:.1f}mm, source={source}'
+                    raw = '无' if raw_gap_mm is None else f'{raw_gap_mm:.1f}mm'
+                    self.get_logger().info(f'腕部开口校验: raw={raw}, {reason}', throttle_duration_sec=1.0)
+                if have_mouth_pose:
+                    position = rs.rs2_deproject_pixel_to_point(self.intr, [float(u), float(v)], depth)
+                    rotation = R.from_rotvec(rotation_vector.ravel())
+                    self.publish_camera_pose(self.publisher_, position, rotation, acquisition_stamp)
+                    x, y, z = position
                     self.get_logger().info(
-                        f'[{self.get_name()}] Pos: ({pos_in_camera_frame[0]:.2f}, {pos_in_camera_frame[1]:.2f}, {pos_in_camera_frame[2]:.2f})',
+                        f'[{self.get_name()}] Pos: ({x:.2f}, {y:.2f}, {z:.2f})',
                         throttle_duration_sec=0.5,
                     )
-                    
 
-                # --- 可视化部分 ---
-                mouth_3d_coords_cm = np.array(pos_in_camera_frame) * 100 if depth > 0 else None
-                # --- 步骤 5: 可视化修正 ---
-                # if is_wrist_cam:
-                #     # 如果旋转了 180 度，我们要用旋转后的 2D 点重新算一个用于显示的位姿(仅用于可视化)
-                #     # 这样 projectPoints 算出来的坐标才能直接画在旋转图上
-                #     image_points_2d_vis = np.array([
-                #         (int(face_landmarks.landmark[idx].x * img_w), int(face_landmarks.landmark[idx].y * img_h))
-                #         for idx in self.model_points_indices
-                #     ], dtype=np.float64)
-                    
-                #     _, rvec_vis, tvec_vis = cv2.solvePnP(
-                #         self.model_points_3d, image_points_2d_vis, self.camera_matrix, self.dist_coeffs
-                #     )
-                # else:
-                rvec_vis, tvec_vis = rotation_vector, tvec_for_vis
-
-                # 调用可视化（使用修正后的 vis 参数）
-                # self.visualize_all_info(color_image, rvec_vis, tvec_vis,
-                                        # mouth_center_2d, mouth_3d_coords_cm)
-        
-        
 
     def visualize_all_info(self, image, rvec, tvec, mouth_center_2d, mouth_3d_coords_cm):
         """在图像上绘制所有需要的信息"""
@@ -360,65 +455,50 @@ class FacePosePublisher(Node):
         self.get_logger().info(f"节点 '{self.get_name()}' 资源已清理。")
 
 def main(args=None):
-    rclpy.init(args=args)
-    # ----------------------------------------------------
-    # WRIST_CAM_SN = "043322071261"  # 腕部相机序列号d435i
-    WRIST_CAM_SN = "335122270893"  # 腕部相机序列号d405
-    FIXED_CAM_SN = "043322071261"  # 固定相机序列号
-    # ----------------------------------------------------
-
-    # 1. 实例化两个相机节点
+    args = list(sys.argv if args is None else args)
+    with_fixed = '--with-fixed-camera' in args
+    rclpy.init(args=[arg for arg in args if arg != '--with-fixed-camera'])
+    wrist_serial = '335122270893'
+    fixed_serial = '043322071261'
     wrist_node = FacePosePublisher(
         node_name='wrist_face_pose_node',
         camera_frame_id='wrist_cam_optical_frame',
         publish_topic='/wrist_face_pose',
-        serial_number=WRIST_CAM_SN
+        serial_number=wrist_serial,
     )
-    
-    fixed_node = FacePosePublisher(
-        node_name='fixed_face_pose_node',
-        camera_frame_id='fixed_cam_optical_frame',
-        publish_topic='/fixed_face_pose',
-        serial_number=FIXED_CAM_SN
-    )
-    
-    # 2. 创建多线程执行器 (MultiThreadedExecutor)
-    # Realsense I/O 和 MediaPipe 处理都是计算密集型和 I/O 密集型操作，
-    # 必须使用多线程来确保两个节点都能及时处理数据。
+    cameras = [(wrist_node, 'Wrist Camera (MediaPipe)')]
+    if with_fixed:
+        fixed_node = FacePosePublisher(
+            node_name='fixed_face_pose_node',
+            camera_frame_id='fixed_cam_optical_frame',
+            publish_topic='/fixed_face_pose',
+            serial_number=fixed_serial,
+        )
+        cameras.append((fixed_node, 'Fixed Camera (MediaPipe)'))
+
     executor = MultiThreadedExecutor()
-    executor.add_node(wrist_node)
-    executor.add_node(fixed_node)
-    
-
+    for node, _ in cameras:
+        executor.add_node(node)
     try:
-        # 【关键修改 B】手动接管主循环
         while rclpy.ok():
-            # 让 ROS 执行器运行 10 毫秒，处理回调（计算位姿并发布）
             executor.spin_once(timeout_sec=0.01)
-
-            # 在主线程中刷新两个窗口
-            if wrist_node.latest_image is not None:
-                cv2.imshow('Wrist Camera (MediaPipe)', wrist_node.latest_image)
-            
-            if fixed_node.latest_image is not None:
-                cv2.imshow('Fixed Camera (MediaPipe)', fixed_node.latest_image)
-
-            # 统一处理按键事件
+            for node, window in cameras:
+                if node.latest_image is not None:
+                    cv2.imshow(window, node.latest_image)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
-
     except KeyboardInterrupt:
         pass
-    except Exception as e:
-        wrist_node.get_logger().error(f"执行器发生异常: {e}")
+    except Exception as exc:
+        wrist_node.get_logger().error(f'执行器发生异常: {exc}')
     finally:
-        # 3. 清理资源
-        wrist_node.cleanup()
-        fixed_node.cleanup()
+        executor.shutdown()
+        for node, _ in cameras:
+            node.cleanup()
+            node.destroy_node()
         cv2.destroyAllWindows()
-        wrist_node.destroy_node()
-        fixed_node.destroy_node()
         rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

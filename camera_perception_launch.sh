@@ -20,9 +20,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# ===== 1. 启动双目人脸/嘴部检测 =====
-echo "[1/2] Starting dual camera face tracker..."
-python3 dual_camera_face_pose.py &
+# ===== 1. 启动腕部相机人脸/嘴部检测 =====
+echo "[1/2] Starting face tracker..."
+python3 dual_camera_face_pose.py "$@" &
 FACE_TRACKER_PID=$!
 
 sleep 1

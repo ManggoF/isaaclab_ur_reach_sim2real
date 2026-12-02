@@ -1,5 +1,6 @@
 """Visual handoff for the deployment node, using its existing ROS controller."""
 
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import math
 
@@ -18,11 +19,14 @@ class VisualFollowConfig:
     horizontal: bool = True
     locked_feed: bool = True
     track_speed: float = 0.03
-    feed_speed: float = 0.03
+    align_speed: float = 0.02
+    lock_distance: float = 0.06
+    relock_distance: float = 0.02
+    feed_speed: float = 0.025
     angular_speed: float = 0.15
     command_interval_s: float = 0.10
-    open_mm: float = 10.0
-    close_mm: float = 8.0
+    open_mm: float = 8.0
+    close_mm: float = 6.0
     open_hold_s: float = 0.3
     timeout_s: float = 0.4
     fixed_tolerance: float = 0.015
@@ -80,18 +84,39 @@ class VisualFollowConfig:
             raise ValueError('run_task.py: VISUAL_FEED_LATERAL_TOL_M 必须在 (0, 0.008]m 内。')
         if not math.isfinite(feed_align_hold) or not 0. < feed_align_hold <= 2.:
             raise ValueError('run_task.py: VISUAL_FEED_ALIGN_HOLD_S 必须在 (0, 2]s 内。')
+        near_settings = {
+            name: getattr(args, f'follow_{name}', getattr(cls, name))
+            for name in ('align_speed', 'lock_distance', 'relock_distance')
+        }
+        for name, value in near_settings.items():
+            if not math.isfinite(value) or value <= 0.:
+                raise ValueError(f'--follow-{name.replace("_", "-")} 必须是有限正数。')
         return cls(insert_depth=float(depth), target_offset=tuple(map(float, offset)),
                    locked_feed=bool(settings.VISUAL_FEED_LOCKED_MODE),
                    position_deadband=position_deadband, angle_deadband_deg=angle_deadband,
                    feed_axis_tolerance_deg=feed_axis_tolerance, feed_lateral_tolerance=feed_lateral_tolerance,
                    feed_align_hold_s=feed_align_hold,
+                   **near_settings,
                    **{key: getattr(args, value) for key, value in mapping.items()})
+
+
+@dataclass(frozen=True)
+class VisualPoseSample:
+    stamp: int
+    position: np.ndarray
+    axis: np.ndarray
+    rotation: R | None = None
 
 
 class VisualMouthFollowMixin:
     visual_only_mode = False
     visual_follow_enabled = False
     visual_follow_started = False
+    NEAR_VISION_MAX_AGE_S = 0.35
+    LOCK_POSITION_TOL_M = 0.012
+    LOCK_AXIS_TOL_RAD = math.radians(5.)
+    RELOCK_AXIS_RAD = math.radians(10.)
+    RELOCK_CONFIRM_S = 0.20
 
     def init_visual_follow(self, args):
         self.visual_follow_enabled = bool(self.visual_only_mode or args.visual_follow_after_fixed)
@@ -112,8 +137,17 @@ class VisualMouthFollowMixin:
         self.visual_gap_mm = None
         self.visual_paired_stamp_ns = None
         self.visual_paired_gap_mm = None
+        self.visual_wrist_samples = deque(maxlen=30)
+        self.visual_head_samples = deque(maxlen=30)
+        self.visual_head_openings = OrderedDict()
+        self.visual_head_paired_opening = None
+        self.visual_alignment_target = None
+        self.visual_alignment_standoff = None
+        self.visual_head_reference = None
+        self.visual_realign_after_withdraw = False
         self.visual_open_since_ns = None
         self.visual_last_open_sample_ns = None
+        self.visual_open_source = None
         self.visual_open_samples = 0
         self.visual_open = False
         self.reset_visual_alignment()
@@ -139,6 +173,14 @@ class VisualMouthFollowMixin:
         if self.visual_follow_enabled:
             self.create_subscription(PoseStamped, args.follow_pose_topic, self.visual_pose_callback, 10)
             self.create_subscription(Vector3Stamped, args.follow_opening_topic, self.visual_opening_callback, 10)
+            if self.visual_early_lock_enabled():
+                self.create_subscription(PoseStamped, '/wrist_head_pose', self.visual_head_pose_callback, 10)
+                self.create_subscription(
+                    Vector3Stamped, '/wrist_face_pose_node/verified_mouth_opening', self.visual_head_opening_callback, 10
+                )
+
+    def visual_early_lock_enabled(self):
+        return self.visual_only_mode and self.visual_follow_config.locked_feed
 
     @staticmethod
     def visual_stamp_ns(msg):
@@ -168,9 +210,9 @@ class VisualMouthFollowMixin:
         local_basis = np.column_stack([np.cross(local_up, local_forward), local_up, local_forward])
         return R.from_matrix(world_basis @ local_basis.T)
 
-    def visual_target_offset_world(self):
+    def visual_target_offset_world(self, axis=None):
         """Offset the spoon target in entry / person's left / world up axes."""
-        forward = self.visual_mouth_axis.astype(np.float64)
+        forward = self.visual_mouth_axis if axis is None else axis
         up = np.array([0., 0., 1.])
         person_left = np.cross(forward, up)
         if np.linalg.norm(person_left) < 0.1:
@@ -209,14 +251,8 @@ class VisualMouthFollowMixin:
         if self.visual_pose_stamp_ns is not None and stamp <= self.visual_pose_stamp_ns:
             return
         try:
-            pose = msg if msg.header.frame_id == self.target_frame else self.tf_buffer.transform(msg, self.target_frame)
-            pos = np.array([pose.pose.position.x, pose.pose.position.y, pose.pose.position.z])
-            quat = np.array([pose.pose.orientation.x, pose.pose.orientation.y, pose.pose.orientation.z, pose.pose.orientation.w])
-            if not np.all(np.isfinite(pos)) or not np.all(np.isfinite(quat)) or np.linalg.norm(quat) < 1e-6:
-                self.visual_pose_rejected = True
-                self.visual_pose_reject_reason = '位置或四元数无效'
-                return
-            axis = -R.from_quat(quat).apply([0., 0., 1.])
+            pos, rotation = self.visual_pose_in_base(msg)
+            axis = -rotation.apply([0., 0., 1.])
             control_axis = self.visual_control_axis(axis)
         except Exception as exc:
             self.visual_pose_rejected = True
@@ -244,11 +280,205 @@ class VisualMouthFollowMixin:
                 (1. - cfg.filter_alpha) * self.visual_mouth_axis + cfg.filter_alpha * control_axis
             )
         self.visual_pose_stamp_ns = stamp
+        if self.visual_early_lock_enabled():
+            self.visual_wrist_samples.append(VisualPoseSample(stamp, pos, control_axis))
         self.pair_visual_sample()
         self.get_logger().info(
             f'已接收融合嘴部目标 {self.visual_pose_topic}: age={(self.get_clock().now().nanoseconds - stamp) * 1e-9:.3f}s, '
             f'pos={np.round(pos, 4)}', throttle_duration_sec=1.0,
         )
+
+    def visual_pose_in_base(self, msg):
+        pose = msg if msg.header.frame_id == self.target_frame else self.tf_buffer.transform(msg, self.target_frame)
+        p, q = pose.pose.position, pose.pose.orientation
+        position = np.array([p.x, p.y, p.z])
+        quat = np.array([q.x, q.y, q.z, q.w])
+        if not np.all(np.isfinite(position)) or not np.all(np.isfinite(quat)) or np.linalg.norm(quat) < 1e-6:
+            raise ValueError('位置或四元数无效')
+        return position, R.from_quat(quat)
+
+    def visual_near_stamp_fresh(self, stamp):
+        return (self.visual_stamp_fresh(stamp)
+                and (self.get_clock().now().nanoseconds - stamp) * 1e-9 <= self.NEAR_VISION_MAX_AGE_S)
+
+    def visual_head_pose_callback(self, msg):
+        stamp = self.visual_stamp_ns(msg)
+        if not self.visual_near_stamp_fresh(stamp):
+            return
+        samples = self.visual_head_samples
+        if samples and stamp <= samples[-1].stamp:
+            return
+        try:
+            pos, rotation = self.visual_pose_in_base(msg)
+        except Exception as exc:
+            self.get_logger().warn(f'腕部相机上脸位姿转换失败: {exc}', throttle_duration_sec=1.0)
+            return
+        sample = VisualPoseSample(stamp, pos, -rotation.apply([0., 0., 1.]), rotation)
+        samples.append(sample)
+        self.pair_head_visual_sample(sample)
+
+    def visual_head_opening_callback(self, msg):
+        stamp = self.visual_stamp_ns(msg)
+        paired = self.visual_head_paired_opening
+        if (not self.visual_near_stamp_fresh(stamp) or stamp in self.visual_head_openings
+                or (paired is not None and stamp <= paired[0].stamp)):
+            return
+        gap = float(np.linalg.norm([msg.vector.x, msg.vector.y, msg.vector.z]) * 1000.)
+        if math.isfinite(gap) and gap <= 80.:
+            self.visual_head_openings[stamp] = gap
+            while len(self.visual_head_openings) > self.visual_head_samples.maxlen:
+                self.visual_head_openings.popitem(last=False)
+            head = self.visual_head_at(stamp)
+            if head is not None:
+                self.pair_head_visual_sample(head)
+
+    def pair_head_visual_sample(self, head):
+        gap = self.visual_head_openings.get(head.stamp)
+        paired = self.visual_head_paired_opening
+        if gap is not None and (paired is None or head.stamp > paired[0].stamp):
+            self.visual_head_paired_opening = (head, gap)
+
+    def visual_poses_agree(self, first, second):
+        return (np.linalg.norm(first.position - second.position) <= self.LOCK_POSITION_TOL_M
+                and first.axis @ second.axis >= math.cos(self.LOCK_AXIS_TOL_RAD))
+
+    def stable_visual_pose(self, samples, hold_s):
+        if not samples or not self.visual_near_stamp_fresh(samples[-1].stamp):
+            return None
+        latest = previous = samples[-1]
+        for count, sample in enumerate(reversed(samples), 1):
+            if ((previous.stamp - sample.stamp) * 1e-9 > self.NEAR_VISION_MAX_AGE_S
+                    or not self.visual_poses_agree(sample, latest)):
+                return None
+            if count >= 3 and (latest.stamp - sample.stamp) >= round(hold_s * 1e9):
+                return latest
+            previous = sample
+        return None
+
+    def visual_target_in_range(self, mouth, axis):
+        cfg = self.visual_follow_config
+        wait = mouth - axis * cfg.standoff
+        return (np.all(np.isfinite(mouth)) and np.all(mouth >= self.WORKSPACE_MIN)
+                and np.all(mouth <= self.WORKSPACE_MAX)
+                and np.all(wait >= self.WORKSPACE_MIN) and np.all(wait <= self.WORKSPACE_MAX)
+                and np.linalg.norm(mouth - self.visual_anchor) <= cfg.max_travel)
+
+    def update_visual_target_lock(self, spoon, wait_error):
+        cfg = self.visual_follow_config
+        if self.visual_alignment_target is None and wait_error <= cfg.lock_distance:
+            if self.visual_pose_rejected:
+                return
+            wrist = self.stable_visual_pose(self.visual_wrist_samples, 0.10)
+            if wrist is None:
+                return
+            head = self.visual_head_at(wrist.stamp)
+            if head is not None and not self.visual_head_matches_mouth(head, wrist):
+                return
+            mouth = wrist.position + self.visual_target_offset_world(wrist.axis)
+            if (not self.visual_target_in_range(mouth, wrist.axis)
+                    or np.linalg.norm(mouth - wrist.axis * cfg.standoff - spoon) > cfg.lock_distance
+                    or (mouth - spoon) @ wrist.axis < cfg.standoff * 0.5):
+                return
+            self.visual_alignment_target = wrist
+            self.reset_visual_alignment()
+            self.get_logger().info(f'近嘴对齐目标已锁定: mouth_base={np.round(mouth, 4)}')
+        locked = self.visual_alignment_target
+        if locked is not None and self.visual_head_reference is None:
+            for wrist in reversed(self.visual_wrist_samples):
+                if not self.visual_near_stamp_fresh(wrist.stamp):
+                    break
+                head = self.visual_head_at(wrist.stamp)
+                if (head is not None and self.visual_poses_agree(wrist, locked)
+                        and self.visual_head_matches_mouth(head, locked)):
+                    self.visual_head_reference = head
+                    self.reset_visual_open_debounce()
+                    self.get_logger().info('已记录腕部相机上脸参考，用于确认锁定后的头部移动。')
+                    break
+
+    def visual_head_at(self, stamp):
+        return next((sample for sample in reversed(self.visual_head_samples) if sample.stamp == stamp), None)
+
+    @staticmethod
+    def visual_head_matches_mouth(head, mouth):
+        x, y, z = head.rotation.inv().apply(mouth.position - head.position)
+        return abs(x) <= 0.045 and 0.02 <= y <= 0.115 and abs(z) <= 0.05
+
+    def confirmed_visual_relock(self, *, for_alignment=False):
+        reference = self.visual_head_reference
+        if reference is None:
+            return None
+        head = self.stable_visual_pose(self.visual_head_samples, self.RELOCK_CONFIRM_S)
+        if head is None or head.stamp <= reference.stamp:
+            return None
+        locked = self.visual_alignment_target
+        rotation = head.rotation * reference.rotation.inv()
+        try:
+            axis = self.visual_control_axis(rotation.apply(locked.axis))
+        except ValueError:
+            return None
+        position = head.position + rotation.apply(locked.position - reference.position)
+        cfg = self.visual_follow_config
+        if np.linalg.norm(position - locked.position) < cfg.relock_distance and axis @ locked.axis > math.cos(self.RELOCK_AXIS_RAD):
+            # A confirmed pose can move outside the insertion gate while still
+            # inside normal relocking thresholds. Realign when vision confirms an opening.
+            paired = self.visual_head_paired_opening
+            if (not for_alignment or self.visual_poses_agree(head, reference) or paired is None
+                    or paired[1] < cfg.open_mm or not self.visual_near_stamp_fresh(paired[0].stamp)
+                    or not self.visual_poses_agree(head, paired[0])):
+                return None
+        target = VisualPoseSample(head.stamp, position, axis)
+        mouth = target.position + self.visual_target_offset_world(target.axis)
+        if not self.visual_target_in_range(mouth, target.axis):
+            return None
+        return target, head
+
+    def apply_visual_relock(self, target, reference):
+        previous = self.visual_alignment_target
+        self.visual_alignment_target, self.visual_head_reference = target, reference
+        self.reset_visual_open_debounce()
+        self.get_logger().info(
+            f'腕部相机上脸确认移动，重新锁定: shift={np.linalg.norm(target.position - previous.position) * 1000.:.1f}mm, '
+            f'mouth_base={np.round(target.position, 4)}'
+        )
+
+    def capture_visible_alignment_distance(self, spoon, mouth, axis, opening_sample):
+        """Align at the current axial distance while the wrist can verify opening."""
+        if (self.visual_alignment_target is None or self.visual_alignment_standoff is not None
+                or opening_sample is None or opening_sample[0] != 'head'):
+            return
+        cfg = self.visual_follow_config
+        offset = mouth - spoon
+        if np.linalg.norm(offset - axis * cfg.standoff) > cfg.lock_distance:
+            return
+        depth = float(offset @ axis)
+        if depth <= cfg.standoff + cfg.align_tolerance:
+            return
+        wait = mouth - axis * depth
+        if np.any(wait < self.WORKSPACE_MIN) or np.any(wait > self.WORKSPACE_MAX):
+            return
+        self.visual_alignment_standoff = depth
+        self.reset_visual_alignment()
+        self.get_logger().info(
+            f'已选择可见开口的对齐距离: standoff={depth * 1000.:.1f}mm，'
+            f'有效开口={opening_sample[2]:.1f}mm。'
+        )
+
+    def resume_visual_alignment_after_withdraw(self, spoon):
+        self.visual_realign_after_withdraw = False
+        relock = self.confirmed_visual_relock()
+        if relock is not None:
+            self.apply_visual_relock(*relock)
+        locked = self.visual_alignment_target
+        mouth = locked.position + self.visual_target_offset_world(locked.axis)
+        if (mouth - spoon) @ locked.axis < self.visual_follow_config.standoff * 0.5:
+            self.stop_episode('FAILURE', '撤回后仍距新嘴部平面过近，无法重新对齐。', spoon)
+            return
+        self.fsm_state = 'VISUAL_TRACK'
+        self.visual_feed_locked = False
+        self.visual_feed_trajectory_sent = False
+        self.visual_last_command_ns = None
+        self.reset_visual_open_debounce()
+        self.get_logger().info('沿原喂入轴撤回已确认，开始低速对齐新锁定目标。')
 
     def visual_wait_status(self):
         if self.visual_pose_received_count == 0:
@@ -280,6 +510,7 @@ class VisualMouthFollowMixin:
         self.visual_open = False
         self.visual_open_since_ns = None
         self.visual_last_open_sample_ns = None
+        self.visual_open_source = None
         self.visual_open_samples = 0
         self.reset_visual_alignment()
 
@@ -290,13 +521,14 @@ class VisualMouthFollowMixin:
         self.visual_align_last_stamp_ns = None
         self.visual_align_samples = 0
 
-    def update_visual_alignment(self, aligned):
+    def update_visual_alignment(self, aligned, stamp=None):
         """Require sustained measured alignment, confirmed by distinct vision frames."""
         if not aligned:
             self.reset_visual_alignment()
             return False
         now = self.get_clock().now().nanoseconds
-        stamp = self.visual_pose_stamp_ns
+        if stamp is None:
+            stamp = self.visual_pose_stamp_ns
         if self.visual_align_since_ns is None:
             self.visual_align_since_ns = now
             self.visual_align_first_stamp_ns = stamp
@@ -319,12 +551,17 @@ class VisualMouthFollowMixin:
             lateral[2] = 0.  # Height has its own gate and is locked during feeding.
         return angle, float(np.linalg.norm(lateral))
 
-    def return_to_visual_alignment(self, reason):
+    def return_to_visual_alignment(self, reason, *, hold=True):
         self.fsm_state = 'VISUAL_TRACK'
         self.visual_feed_locked = False
         self.visual_feed_trajectory_planned = False
         self.visual_last_command_ns = None
-        self.hold_visual_position('喂入尚未下发，重新进行最终对齐: ' + reason)
+        message = '喂入尚未下发，重新进行最终对齐: ' + reason
+        if hold:
+            self.hold_visual_position(message)
+        else:
+            self.reset_visual_open_debounce()
+            self.get_logger().info(message)
 
     def visual_opening_ready(self):
         # Both outputs must originate from the SAME camera acquisition, not a held pose.
@@ -333,16 +570,61 @@ class VisualMouthFollowMixin:
             and self.visual_stamp_fresh(self.visual_paired_stamp_ns)
         )
 
-    def update_visual_open_debounce(self):
-        if not self.visual_opening_ready():
+    def visual_opening_observation(self):
+        locked = self.visual_alignment_target
+        if locked is None:
+            if self.visual_opening_ready():
+                return ('wrist', self.visual_paired_stamp_ns, self.visual_paired_gap_mm), ''
+            return None, '缺少同帧嘴部开口'
+        reference = self.visual_head_reference
+        if reference is not None:
+            head = self.visual_head_samples[-1]
+            if not self.visual_near_stamp_fresh(head.stamp):
+                return None, '上脸位姿过期'
+            if not self.visual_poses_agree(head, reference):
+                shift = np.linalg.norm(head.position - reference.position) * 1000.
+                angle = math.degrees(math.acos(float(np.clip(head.axis @ reference.axis, -1., 1.))))
+                return None, f'上脸偏离锁定参考（{shift:.1f}mm, {angle:.1f}°）'
+            if self.visual_head_paired_opening is None:
+                return None, '缺少与上脸位姿同帧的有效开口'
+            paired, gap = self.visual_head_paired_opening
+            if paired.stamp < reference.stamp or not self.visual_near_stamp_fresh(paired.stamp):
+                return None, '没有当前锁定点的新鲜开口'
+            if not self.visual_poses_agree(paired, reference):
+                return None, '开口对应的上脸与锁定参考不一致'
+            return ('head', paired.stamp, gap), ''
+        if (self.visual_wrist_samples and not self.visual_pose_rejected
+                and self.visual_near_stamp_fresh(self.visual_paired_stamp_ns)
+                and self.visual_poses_agree(self.visual_wrist_samples[-1], locked)):
+            paired = next((pose for pose in reversed(self.visual_wrist_samples)
+                           if pose.stamp == self.visual_paired_stamp_ns), None)
+            if paired is not None and self.visual_poses_agree(paired, locked):
+                return ('wrist', paired.stamp, self.visual_paired_gap_mm), ''
+        return None, '缺少上脸参考及与锁定点一致的嘴部开口'
+
+    def latest_visual_alignment_axis(self, axis, source):
+        if self.visual_alignment_target is None or source == 'wrist':
+            return self.visual_control_axis(self.visual_raw_axis)
+        if source == 'head':
+            wrist = self.visual_wrist_samples[-1]
+            if (not self.visual_pose_rejected and self.visual_near_stamp_fresh(wrist.stamp)
+                    and self.visual_poses_agree(wrist, self.visual_alignment_target)):
+                return wrist.axis
+        return axis
+
+    def update_visual_open_debounce(self, sample):
+        if sample is None:
             self.reset_visual_open_debounce()
             return False
-        stamp = self.visual_paired_stamp_ns
-        gap = self.visual_paired_gap_mm
+        source, stamp, gap = sample
         cfg = self.visual_follow_config
+        if self.visual_open_source != source:
+            self.reset_visual_open_debounce()
+            self.visual_open_source = source
         if stamp != self.visual_last_open_sample_ns:
+            max_gap = cfg.timeout_s if self.visual_alignment_target is None else min(cfg.timeout_s, self.NEAR_VISION_MAX_AGE_S)
             if (self.visual_last_open_sample_ns is not None
-                    and (stamp - self.visual_last_open_sample_ns) * 1e-9 > cfg.timeout_s):
+                    and (stamp - self.visual_last_open_sample_ns) * 1e-9 > max_gap):
                 self.reset_visual_open_debounce()
             if gap <= cfg.close_mm:
                 self.reset_visual_open_debounce()
@@ -353,6 +635,7 @@ class VisualMouthFollowMixin:
                 self.visual_open_samples += 1
             else:
                 self.reset_visual_open_debounce()
+            self.visual_open_source = source
             self.visual_last_open_sample_ns = stamp
         return (
             self.visual_open and self.visual_open_samples >= 3
@@ -448,13 +731,22 @@ class VisualMouthFollowMixin:
         return 1.0 - float(np.clip(gain, 0., 0.95))
 
     def update_visual_feed_trajectory(self, ee_pos, quat, spoon, target):
-        """Dispatch one complete feed and monitor actual arrival, never resend."""
+        """Dispatch one complete feed and monitor actual arrival."""
         cfg = self.visual_follow_config
         if not self.visual_feed_trajectory_planned:
+            if self.visual_alignment_target is not None:
+                opening, reason = self.visual_opening_observation()
+                if not self.update_visual_open_debounce(opening):
+                    self.return_to_visual_alignment(reason or '开口未持续满足喂入条件', hold=False)
+                    return
             actual_rot = R.from_quat(quat[[1, 2, 3, 0]])
             axis_error, lateral = self.visual_axis_alignment(
                 spoon, actual_rot, self.visual_feed_mouth, self.visual_feed_axis,
             )
+            if self.visual_alignment_target is not None:
+                observed_axis = self.latest_visual_alignment_axis(self.visual_feed_axis, self.visual_open_source)
+                observed_error, _ = self.visual_axis_alignment(spoon, actual_rot, self.visual_feed_mouth, observed_axis)
+                axis_error = max(axis_error, observed_error)
             pose_error = (R.from_quat(self.visual_feed_quat[[1, 2, 3, 0]]) * actual_rot.inv()).magnitude()
             if (axis_error > math.radians(cfg.feed_axis_tolerance_deg)
                     or lateral > cfg.feed_lateral_tolerance
@@ -531,6 +823,11 @@ class VisualMouthFollowMixin:
         if self.data_is_stale() or (not self.args.dry_run and not self.ros_control_is_ready()):
             self.abort_visual_feed(spoon, quat, '规划后机器人反馈/控制器失效')
             return
+        if self.visual_alignment_target is not None:
+            opening, reason = self.visual_opening_observation()
+            if not self.update_visual_open_debounce(opening):
+                self.return_to_visual_alignment('规划后' + (reason or '开口未持续满足喂入条件'), hold=False)
+                return
         if not self.visual_feed_locked and (
                 self.visual_pose_rejected or not self.visual_stamp_fresh(self.visual_pose_stamp_ns)
                 or not self.visual_opening_ready()):
@@ -573,7 +870,28 @@ class VisualMouthFollowMixin:
             else:
                 self.stop_episode("TIMEOUT", "视觉跟随等待超时", spoon)
             return
-        if not (feeding and self.visual_feed_locked) and (
+        if self.visual_alignment_target is not None:
+            locked = self.visual_alignment_target
+            lock_mouth = locked.position + self.visual_target_offset_world(locked.axis)
+            standoff = self.visual_alignment_standoff or cfg.standoff
+            at_waiting_point = np.linalg.norm(lock_mouth - locked.axis * standoff - spoon) <= cfg.align_tolerance
+            relock = self.confirmed_visual_relock(
+                for_alignment=at_waiting_point and not self.visual_feed_trajectory_sent,
+            )
+            if relock is not None:
+                self.apply_visual_relock(*relock)
+                if feeding and self.visual_feed_trajectory_sent:
+                    self.visual_realign_after_withdraw = self.fsm_state == "VISUAL_FEED"
+                    self.start_success_withdraw(spoon, quat)
+                    if not self.episode_stopped:
+                        self.update_success_withdraw()
+                    return
+                if feeding:
+                    self.fsm_state = "VISUAL_TRACK"
+                    self.visual_feed_locked = False
+                    feeding = False
+        use_locked_target = (feeding and self.visual_feed_locked) or self.visual_alignment_target is not None
+        if not use_locked_target and (
                 self.visual_pose_rejected or not self.visual_stamp_fresh(self.visual_pose_stamp_ns)):
             if feeding:
                 self.abort_visual_feed(spoon, quat, "视觉目标丢失、跳变或过期")
@@ -614,15 +932,38 @@ class VisualMouthFollowMixin:
                     self.hold_visual_position("首次视觉嘴部目标超出工作空间，等待有效目标。")
                     return
                 self.visual_anchor = mouth.copy()
-                self.get_logger().info(f"纯视觉跟随中心已锁定: mouth_base={np.round(self.visual_anchor, 4)}，跟随范围半径25 cm。")
-            if max(np.linalg.norm(self.visual_raw_pos - self.visual_anchor),
-                   np.linalg.norm(self.corrected_visual_mouth() - self.visual_anchor)) > cfg.max_travel:
-                self.hold_visual_position("视觉目标超出跟随中心附近 25 cm 的范围。")
+                self.get_logger().info(
+                    f"视觉跟随中心已记录: mouth_base={np.round(self.visual_anchor, 4)}，"
+                    f"跟随范围半径{cfg.max_travel * 100:.0f} cm。"
+                )
+            mouth, axis = self.corrected_visual_mouth(), self.visual_mouth_axis
+            track_speed = cfg.track_speed
+            if self.visual_early_lock_enabled():
+                wait_error = float(np.linalg.norm(mouth - axis * cfg.standoff - spoon))
+                self.update_visual_target_lock(spoon, wait_error)
+                if self.visual_alignment_target is not None:
+                    locked = self.visual_alignment_target
+                    axis = locked.axis
+                    mouth = locked.position + self.visual_target_offset_world(axis)
+                    track_speed = min(cfg.track_speed, cfg.align_speed)
+                else:
+                    blend = float(np.clip((wait_error - cfg.lock_distance) / cfg.lock_distance, 0., 1.))
+                    near_speed = min(cfg.track_speed, cfg.align_speed)
+                    track_speed = near_speed + blend * (cfg.track_speed - near_speed)
+            if self.visual_alignment_target is None and max(
+                    np.linalg.norm(self.visual_raw_pos - self.visual_anchor),
+                    np.linalg.norm(mouth - self.visual_anchor)) > cfg.max_travel:
+                self.hold_visual_position(f"视觉目标超出跟随中心附近 {cfg.max_travel * 100:.0f} cm 的范围。")
                 return
-            self.set_visual_safety_target(self.corrected_visual_mouth(), self.visual_mouth_axis)
-            target = self.mouth_pos - self.compute_mouth_axis() * cfg.standoff
-            current_rot = R.from_quat(quat[[1, 2, 3, 0]])
+            self.set_visual_safety_target(mouth, axis)
+            opening_sample, opening_reason = self.visual_opening_observation()
+            stable_open = self.update_visual_open_debounce(opening_sample)
             desired_axis = self.compute_mouth_axis()
+            if stable_open:
+                self.capture_visible_alignment_distance(spoon, self.mouth_pos, desired_axis, opening_sample)
+            standoff = self.visual_alignment_standoff or cfg.standoff
+            target = self.mouth_pos - desired_axis * standoff
+            current_rot = R.from_quat(quat[[1, 2, 3, 0]])
             if cfg.horizontal:
                 goal_rot = self.level_spoon_rotation(desired_axis)
             else:
@@ -648,22 +989,24 @@ class VisualMouthFollowMixin:
         rotation_error = (goal_rot * current_rot.inv()).as_rotvec()
         settled = np.max(np.abs(self.current_joint_vel)) < 0.03
         if not feeding:
-            stable_open = self.update_visual_open_debounce()
             angle_tolerance = math.radians(1. if cfg.horizontal else 5.)
             height_aligned = not cfg.horizontal or abs(target[2] - spoon[2]) <= cfg.height_tolerance
             axis_error, lateral_error = self.visual_axis_alignment(
-                spoon, current_rot, self.mouth_pos, self.visual_mouth_axis,
+                spoon, current_rot, self.mouth_pos, axis,
             )
             # The smoothed tracking axis can lag a turn of the head. A recent
             # accepted /mouth_pose must independently agree with the actual spoon.
-            latest_axis = self.visual_control_axis(self.visual_raw_axis)
+            latest_axis = self.latest_visual_alignment_axis(axis, opening_sample[0] if opening_sample else None)
             latest_axis_error, _ = self.visual_axis_alignment(spoon, current_rot, self.mouth_pos, latest_axis)
             axis_tolerance = math.radians(cfg.feed_axis_tolerance_deg)
             aligned = (error <= cfg.align_tolerance and height_aligned and settled
                        and np.linalg.norm(rotation_error) <= angle_tolerance
                        and max(axis_error, latest_axis_error) <= axis_tolerance
                        and lateral_error <= cfg.feed_lateral_tolerance)
-            alignment_confirmed = self.update_visual_alignment(aligned and stable_open)
+            alignment_confirmed = self.update_visual_alignment(
+                aligned and stable_open,
+                opening_sample[1] if self.visual_alignment_target is not None and opening_sample else None,
+            )
             final_alignment = stable_open and error <= cfg.align_tolerance
             if final_alignment:
                 self.get_logger().info(
@@ -671,17 +1014,21 @@ class VisualMouthFollowMixin:
                     f'latest_axis_error={math.degrees(latest_axis_error):.2f}deg '
                     f'(limit={cfg.feed_axis_tolerance_deg:.2f}deg), '
                     f'lateral={lateral_error * 1000.:.1f}/{cfg.feed_lateral_tolerance * 1000.:.1f}mm, '
-                    f'settled={settled}, aligned={aligned}, frames={self.visual_align_samples}, '
+                    f'height_ok={height_aligned}, settled={settled}, aligned={aligned}, frames={self.visual_align_samples}, '
                     f'spoon_axis={np.round(current_rot.apply(self.SPOON_FORWARD_AXIS_LOCAL), 4)}, '
-                    f'mouth_axis={np.round(self.visual_mouth_axis, 4)}', throttle_duration_sec=0.5,
+                    f'mouth_axis={np.round(axis, 4)}', throttle_duration_sec=0.5,
                 )
-            if alignment_confirmed:
+            if alignment_confirmed and (not self.visual_early_lock_enabled() or self.visual_alignment_target is not None):
                 self.fsm_state = "VISUAL_FEED"
-                self.visual_feed_mouth = self.corrected_visual_mouth().copy()
+                self.visual_feed_mouth = mouth.copy()
                 self.visual_feed_start_spoon = spoon.copy()
-                self.visual_feed_observed_mouth = self.visual_raw_pos.copy()
-                self.visual_feed_observed_axis = self.visual_raw_axis.copy()
-                self.visual_feed_axis = self.visual_mouth_axis.copy()
+                if self.visual_alignment_target is None:
+                    self.visual_feed_observed_mouth = self.visual_raw_pos.copy()
+                    self.visual_feed_observed_axis = self.visual_raw_axis.copy()
+                else:
+                    self.visual_feed_observed_mouth = self.visual_alignment_target.position.copy()
+                    self.visual_feed_observed_axis = axis.copy()
+                self.visual_feed_axis = axis.copy()
                 self.visual_feed_locked = bool(cfg.locked_feed)
                 self.visual_feed_insert_depth = float(cfg.insert_depth)
                 self.visual_feed_height = float(spoon[2])
@@ -704,11 +1051,7 @@ class VisualMouthFollowMixin:
                     "将保持当前姿态，沿锁定嘴轴一次下发连续喂入轨迹。"
                 )
                 if self.visual_feed_locked:
-                    self.get_logger().info(
-                        "本次喂入目标已锁定；后续视觉开口/位姿仅接收，不改变目标或触发中止，"
-                        "到位并保持后沿锁定方向撤回归位；力觉继续记录，力/力矩超限不触发撤回，"
-                        "机器人反馈和轨迹保护继续生效。"
-                    )
+                    self.get_logger().info("喂入轨迹使用锁定的嘴部位置和方向；到位后沿进入方向撤回归位。")
                 return
         elif not (error <= cfg.feed_tolerance and settled):
             self.visual_feed_stable_steps = 0
@@ -717,7 +1060,7 @@ class VisualMouthFollowMixin:
         horizon = max(self.control_period, self.args.min_trajectory_duration)
         rotation_step = self.clip_vector_norm(rotation_error, cfg.angular_speed * horizon)
         next_rot = R.from_rotvec(rotation_step) * current_rot
-        spoon_step = self.clip_vector_norm(target - spoon, (cfg.feed_speed if feeding else cfg.track_speed) * horizon)
+        spoon_step = self.clip_vector_norm(target - spoon, (cfg.feed_speed if feeding else track_speed) * horizon)
         next_ee = spoon + spoon_step - next_rot.apply(self.SPOON_OFFSET)
         delta = np.concatenate([next_ee - ee_pos, rotation_step]).astype(np.float32)
         if self.learned_safety_enabled:
@@ -747,7 +1090,7 @@ class VisualMouthFollowMixin:
             try:
                 joint_target, predicted_delta = self.ik.joint_target_from_spoon_error(
                     self.current_joint_pos, error_ik[:3], error_ik[3:], offset_ik,
-                    self.args.max_joint_step, cfg.track_speed * horizon, cfg.angular_speed * horizon,
+                    self.args.max_joint_step, track_speed * horizon, cfg.angular_speed * horizon,
                     position_deadband, angle_deadband,
                 )
             except (ValueError, np.linalg.LinAlgError) as exc:
@@ -770,12 +1113,25 @@ class VisualMouthFollowMixin:
         if not np.all(np.isfinite(joint_target)):
             self.stop_episode("FAILURE", "视觉跟随 IK 输出无效", spoon)
             return
+        opening_used = '无'
+        if opening_sample is not None:
+            source, _, gap = opening_sample
+            opening_used = f'{gap:.1f}mm/{source}'
+            if not stable_open:
+                if not self.visual_open and gap < cfg.open_mm:
+                    opening_reason = f'有效开口小于{cfg.open_mm:.1f}mm'
+                else:
+                    opening_reason = f'等待开口确认（{self.visual_open_samples}帧）'
         self.get_logger().info(
             f"视觉阶段={self.fsm_state}, target_error={error:.4f}m, "
             f"angle_error={math.degrees(np.linalg.norm(rotation_error)):.1f}deg, "
             f"pitch={self.last_fsm_metrics['handle_tilt_deg']:.1f}deg, "
             f"bowl_tilt={self.last_fsm_metrics['bowl_tilt_deg']:.1f}deg, "
-            f"opening={self.visual_gap_mm}, dry_run={self.args.dry_run}", throttle_duration_sec=0.5,
+            f"opening_raw={self.visual_gap_mm}, opening_used={opening_used}, "
+            f"stable_open={stable_open}, opening_status={opening_reason or '有效'}, "
+            f"standoff={standoff * 1000.:.1f}mm, speed_limit={track_speed * 1000.:.0f}mm/s, "
+            f"near_locked={self.visual_alignment_target is not None}, dry_run={self.args.dry_run}",
+            throttle_duration_sec=0.5,
         )
         self.record_wrench_sample(spoon, np.zeros(6), np.zeros(6), np.zeros(6), delta, state, delta)
         # Leave time for controller dispatch; replacing its trajectory on every

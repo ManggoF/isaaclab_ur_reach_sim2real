@@ -769,7 +769,8 @@ class VisualMouthFollowTest(unittest.TestCase):
             args, _ = parse_args()
         self.assertEqual(args.follow_pose_topic, '/mouth_pose')
         self.assertEqual(args.follow_opening_topic, '/mouth_opening')
-        self.assertEqual(args.follow_feed_speed, 0.03)
+        self.assertEqual(args.follow_feed_speed, 0.025)
+        self.assertEqual((args.mouth_open_mm, args.mouth_close_mm, args.mouth_open_hold), (8., 6., 0.3))
         self.assertTrue(args.follow_horizontal)
         cfg = VisualFollowConfig.from_args(args, ArmPolicyDeployNode)
         self.assertEqual(cfg.target_offset, tuple(ArmPolicyDeployNode.VISUAL_TARGET_OFFSET_M))
@@ -821,13 +822,15 @@ class MouthPoseFusionTest(unittest.TestCase):
         node.get_logger = Mock(return_value=Mock())
         node.target_frame = 'base_link'
         node.mouth_openings = {camera: OrderedDict() for camera in ('wrist', 'fixed')}
-        node.pending_poses = {camera: OrderedDict() for camera in ('wrist', 'fixed')}
+        node.pending_poses = {camera: OrderedDict() for camera in ('wrist', 'fixed', 'wrist_head')}
         node.camera_pose_cache = {}
         node.CAMERA_MODE = 'auto'
         node.last_selected_key = None
+        node.last_head_stamp_ns = None
         node.last_published_pose = node.last_published_axis = node.last_accepted_time = None
         node.publisher = Mock()
         node.opening_publisher = Mock()
+        node.head_publisher = Mock()
 
         def transform(msg, *args, **kwargs):
             transformed = deepcopy(msg)
@@ -849,6 +852,24 @@ class MouthPoseFusionTest(unittest.TestCase):
         if publish_opening:
             node.mouth_opening_callback(camera, opening)
         return pose, opening
+
+    def test_head_pose_uses_acquisition_tf_and_publishes_without_a_mouth_pose(self):
+        node = self.fake_fusion()
+        task = HybridNode()
+        pose, _ = task.send_sample(stamp=node.now_ns)
+        pose.header.frame_id = 'wrist_cam_optical_frame'
+        node.wrist_head_pose_callback(pose)
+        node.now_ns += 30_000_000
+        node.fusion_timer_callback()
+        node.fusion_timer_callback()
+        node.head_publisher.publish.assert_called_once()
+        tracked = node.head_publisher.publish.call_args.args[0]
+        self.assertEqual(tracked.header.frame_id, 'base_link')
+        self.assertEqual(tracked.header.stamp, pose.header.stamp)
+        node.tf_buffer.can_transform.assert_called_once_with(
+            'base_link', 'wrist_cam_optical_frame', Time.from_msg(pose.header.stamp),
+        )
+        node.publisher.publish.assert_not_called()
 
     def test_fixed_camera_pose_and_opening_are_used_together(self):
         node = self.fake_fusion()

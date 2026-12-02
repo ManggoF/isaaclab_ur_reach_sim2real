@@ -47,7 +47,9 @@ class VisualOnlyTest(unittest.TestCase):
         self.assertTrue(node.visual_follow_enabled)
         self.assertFalse(node.args.visual_follow_after_fixed)
         topics = [call.args[1] for call in node.create_subscription.call_args_list]
-        self.assertEqual(topics, ['/mouth_pose', '/mouth_opening'])
+        self.assertEqual(topics, [
+            '/mouth_pose', '/mouth_opening', '/wrist_head_pose', '/wrist_face_pose_node/verified_mouth_opening',
+        ])
 
     def test_visual_timing_records_arm_inference_with_identical_motion_commands(self):
         baseline = self.direct_node()
@@ -98,6 +100,17 @@ class VisualOnlyTest(unittest.TestCase):
         self.assertIsNotNone(node.policy)
         self.assertIsNotNone(node.safety_policy)
 
+    def test_waiting_distance_default_depends_on_locked_visual_mode_and_allows_override(self):
+        cases = ((True, True, [], 0.10), (False, True, [], 0.06),
+                 (True, False, [], 0.06), (True, True, ['--follow-standoff', '0.08'], 0.08))
+        for visual_only, locked, cli, standoff in cases:
+            with (self.subTest(visual_only=visual_only, locked=locked, cli=cli),
+                  patch.object(ArmPolicyDeployNode, 'VISUAL_ONLY_MODE', visual_only),
+                  patch.object(ArmPolicyDeployNode, 'VISUAL_FEED_LOCKED_MODE', locked),
+                  patch('sys.argv', ['run_task.py', *cli])):
+                args, _ = parse_args()
+                self.assertEqual(args.follow_standoff, standoff)
+
     def test_starts_tracking_without_fixed_target_or_policy_then_waits_for_vision(self):
         node = self.direct_node()
         before = node.current_joint_pos.copy()
@@ -140,6 +153,11 @@ class VisualOnlyTest(unittest.TestCase):
         node.send_sample(gap_mm=5.)
         node.tick()
         np.testing.assert_allclose(node.visual_anchor, node.live_mouth)
+        node.visual_raw_pos = node.visual_anchor + [0., 0., node.visual_follow_config.max_travel + 0.001]
+        node.tick()
+        self.assertTrue(node.visual_holding)
+        self.assertEqual(node.fsm_state, 'VISUAL_TRACK')
+        node.visual_raw_pos = node.live_mouth.copy()
         for _ in range(540):
             node.send_sample(gap_mm=5.)
             node.tick()
@@ -147,10 +165,6 @@ class VisualOnlyTest(unittest.TestCase):
         waiting = node.live_mouth - node.mouth_axis * 0.06
         self.assertLess(np.linalg.norm(actual - waiting), np.linalg.norm(spoon - waiting) - 0.10)
         self.assertGreater(len(node.commands), 50, 'Distance from startup must not block visual commands')
-        self.assertEqual(node.fsm_state, 'VISUAL_TRACK')
-        node.visual_raw_pos = node.visual_anchor + [0., 0., 0.251]
-        node.tick()
-        self.assertTrue(node.visual_holding)
         self.assertEqual(node.fsm_state, 'VISUAL_TRACK')
 
     def test_complete_direct_feed_and_withdrawal_uses_no_actors(self):

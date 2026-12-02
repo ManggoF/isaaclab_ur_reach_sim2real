@@ -118,13 +118,13 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
     VISUAL_FEED_AXIS_TOL_DEG = 1.0  # 喂入前：实际勺轴与控制嘴轴、最新视觉嘴轴均须在此误差内。
     VISUAL_FEED_LATERAL_TOL_M = 0.002  # 喂入前横向对中容差2mm；水平模式的高度仍单独检查。
     VISUAL_FEED_ALIGN_HOLD_S = 0.3  # 连续对齐至少0.3s且经过至少3帧新视觉数据，才允许喂入。
+    VISUAL_LOCKED_STANDOFF_M = 0.10  # 纯视觉锁定喂入的基础等待距离。
     VISUAL_INSERT_DEPTH_M = -0.008  # 嘴平面前8mm；仅改变喂入终点。
     VISUAL_INSERT_DEPTH_MIN_M = -0.020  # 允许终点位于视觉嘴平面前最多 2 cm，便于缩短前送。
     VISUAL_INSERT_DEPTH_MAX_M = 0.080  # 最大 8 cm，配合至少 10 cm 撤回，退出嘴平面后再归位。
-    VISUAL_FEED_LOCKED_MODE = True  # 张嘴对准后锁定喂入，忽略后续视觉遮挡/闭嘴/头部位移；力觉仅记录，保留机器人反馈和轨迹保护。
+    VISUAL_FEED_LOCKED_MODE = True  # 使用锁定目标一次下发喂入轨迹，保留机器人反馈和轨迹保护。
     # [向嘴内/向前, 向本人左侧, 向上]；负值分别为向外、本人右侧、向下。
-    # 保持全零；深度不足只修改 VISUAL_INSERT_DEPTH_M，不移动视觉跟随等待位置。
-    VISUAL_TARGET_OFFSET_M = (0.00, 0.00, 0.00)
+    VISUAL_TARGET_OFFSET_M = (0.00, 0.00, -0.020)
     FEED_INSERT_ALIGN_DOT_MIN = 0.8
     FEED_STABLE_STEPS_REQUIRED = 5
     SUCCESS_HOLD_STEPS_AFTER_REACHED = 30
@@ -412,7 +412,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
                 f"target_offset[forward,person_left,up]={self.visual_follow_config.target_offset}m, "
                 f"horizontal={args.follow_horizontal}, "
                 f"locked_feed={self.visual_follow_config.locked_feed}, "
-                f"opening={args.mouth_open_mm:.1f}mm/{args.mouth_open_hold:.2f}s；"
+                f"opening={args.mouth_open_mm:.1f}mm/{args.mouth_open_hold:.2f}s, "
+                f"close={args.mouth_close_mm:.1f}mm, feed_speed={args.follow_feed_speed * 1000.:.1f}mm/s；"
                 f"融合目标={args.follow_pose_topic}，开口={args.follow_opening_topic}。"
             )
             self.get_logger().info(
@@ -421,8 +422,15 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             )
             if self.visual_follow_config.locked_feed:
                 self.get_logger().info(
-                    "喂入锁定模式：张嘴和对准检查只在开始前进行；喂入及成功保持期间使用锁定目标，"
-                    "后续相机遮挡、开口变化和视觉头部位移不打断轨迹。"
+                    "喂入锁定模式：张嘴和对准检查在前送之前进行，喂入及成功保持期间使用锁定目标。"
+                )
+            if self.visual_early_lock_enabled():
+                cfg = self.visual_follow_config
+                self.get_logger().info(
+                    f"近嘴对齐: 快速接近={cfg.track_speed * 1000.:.0f}mm/s, "
+                    f"对齐上限={min(cfg.track_speed, cfg.align_speed) * 1000.:.0f}mm/s, "
+                    f"锁定范围=距等待点{cfg.lock_distance * 1000.:.0f}mm；"
+                    f"腕部相机上脸确认移动{cfg.relock_distance * 1000.:.0f}mm或转头{math.degrees(self.RELOCK_AXIS_RAD):.0f}°时更新目标。"
                 )
         else:
             self.get_logger().info(
@@ -2110,7 +2118,9 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         self.withdraw_distance_m = (
             self.SAFETY_STRENGTHEN_WITHDRAW_DISTANCE_M if safety_triggered else float(self.args.withdraw_distance)
         )
-        withdraw_label = "安全加强" if safety_triggered else "成功后"
+        withdraw_label = "安全加强" if safety_triggered else (
+            "重新对齐前" if self.visual_realign_after_withdraw else "成功后"
+        )
         self.previous_arm_action.fill(0.0)
         if not safety_triggered:
             self.previous_safety_action.fill(0.0)
@@ -2147,7 +2157,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             self.stop_episode("FAILURE", f"{withdraw_label}撤回目标超出工作空间，取消自动归位。", spoon_center)
             return
         self.get_logger().warn(
-            f"{withdraw_label}先直线撤回再归位: "
+            f"{withdraw_label}直线撤回: "
             f"distance={self.withdraw_distance_m:.3f}m, speed={self.SUCCESS_WITHDRAW_SPEED_M_S:.3f}m/s, "
             f"direction={np.round(self.success_withdraw_direction, 4)}, goal_spoon={np.round(goal_spoon, 4)}；"
             "一次下发完整连续轨迹，保持末端姿态，等待实际反馈到位。"
@@ -2166,7 +2176,9 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         assert self.success_withdraw_direction is not None
         assert self.success_withdraw_quat_wxyz is not None
         assert self.success_withdraw_start_time_ns is not None
-        withdraw_label = "安全加强" if self.withdrawal_reason == "SAFETY" else "成功后"
+        withdraw_label = "安全加强" if self.withdrawal_reason == "SAFETY" else (
+            "重新对齐前" if self.visual_realign_after_withdraw else "成功后"
+        )
         now_ns = self.get_clock().now().nanoseconds
         elapsed_s = (now_ns - self.success_withdraw_start_time_ns) * 1.0e-9
         if elapsed_s >= self.SUCCESS_WITHDRAW_TIMEOUT_S:
@@ -2230,6 +2242,9 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         self.success_withdraw_stable_steps = self.success_withdraw_stable_steps + 1 if pose_reached and settled else 0
         if self.success_withdraw_stable_steps >= self.SUCCESS_WITHDRAW_STABLE_STEPS:
             self.success_withdraw_complete = True
+            if self.visual_realign_after_withdraw:
+                self.resume_visual_alignment_after_withdraw(spoon_center)
+                return
             self.fsm_state = "DONE"
             self.stop_episode(
                 self.withdrawal_reason, f"{withdraw_label}已沿进入方向的反方向撤回 {progress:.3f}m，开始归位。", spoon_center
@@ -2959,13 +2974,29 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--visual-follow-after-fixed", action="store_true", help="After policy reaches the fixed point, follow /mouth_pose, feed on stable opening, then withdraw/reset.")
     parser.add_argument("--follow-pose-topic", default=ArmPolicyDeployNode.DEFAULT_MOUTH_TOPIC, help="Fused mouth PoseStamped; preserve the detection stamp when holding an old target.")
     parser.add_argument("--follow-opening-topic", default="/mouth_opening", help="Selected camera's same-frame stamped 3D lip separation vector, in meters.")
-    parser.add_argument("--follow-standoff", type=float, default=0.06, help="Closed-mouth spoon waiting distance, in meters.")
+    default_standoff = (
+        ArmPolicyDeployNode.VISUAL_LOCKED_STANDOFF_M
+        if ArmPolicyDeployNode.VISUAL_ONLY_MODE and ArmPolicyDeployNode.VISUAL_FEED_LOCKED_MODE
+        else VisualFollowConfig.standoff
+    )
+    parser.add_argument("--follow-standoff", type=float, default=default_standoff,
+                        help="Pre-feed spoon alignment distance in meters (default: %(default)g).")
     parser.add_argument("--follow-horizontal", action=argparse.BooleanOptionalAction, default=True, help="Keep spoon forward axis horizontal and bowl facing up; allow height tracking, then lock height during feeding. Use --no-follow-horizontal for the previous 3D mouth-axis behavior.")
-    parser.add_argument("--follow-speed", type=float, default=0.06, help="Visual tracking Cartesian speed, in m/s.")
-    parser.add_argument("--follow-feed-speed", type=float, default=0.03, help="Nominal average speed of the continuous insertion trajectory in m/s, before UR speed scaling.")
-    parser.add_argument("--mouth-open-mm", type=float, default=10.0, help="Lip separation threshold to begin mouth-open debounce, in mm.")
-    parser.add_argument("--mouth-close-mm", type=float, default=8.0, help="Lip separation threshold to cancel feeding, in mm.")
-    parser.add_argument("--mouth-open-hold", type=float, default=0.3, help="Minimum continuous fresh mouth-open interval before insertion, in seconds.")
+    parser.add_argument("--follow-speed", type=float, default=0.08, help="Visual approach Cartesian speed, in m/s.")
+    parser.add_argument("--follow-align-speed", type=float, default=VisualFollowConfig.align_speed,
+                        help="Near-mouth visual alignment speed limit, in m/s.")
+    parser.add_argument("--follow-lock-distance", type=float, default=VisualFollowConfig.lock_distance,
+                        help="Distance from the waiting waypoint to lock a stable mouth target, in meters.")
+    parser.add_argument("--follow-relock-distance", type=float, default=VisualFollowConfig.relock_distance,
+                        help="Wrist-camera head displacement required to update the lock, in meters.")
+    parser.add_argument("--follow-feed-speed", type=float, default=VisualFollowConfig.feed_speed,
+                        help="Nominal insertion speed before UR speed scaling, in m/s (default: %(default)g).")
+    parser.add_argument("--mouth-open-mm", type=float, default=VisualFollowConfig.open_mm,
+                        help="Lip separation threshold to begin mouth-open debounce, in mm (default: %(default)g).")
+    parser.add_argument("--mouth-close-mm", type=float, default=VisualFollowConfig.close_mm,
+                        help="Lip separation threshold to clear mouth-open confirmation, in mm (default: %(default)g).")
+    parser.add_argument("--mouth-open-hold", type=float, default=VisualFollowConfig.open_hold_s,
+                        help="Minimum continuous fresh mouth-open interval before insertion, in seconds.")
     parser.add_argument("--follow-timeout", type=float, default=24.0, help="Maximum age of live visual samples, in seconds.")
     parser.add_argument("--fixed-reach-tolerance", type=float, default=0.015, help="Fixed-point tolerance before visual handoff, in meters.")
     parser.add_argument("--target-frame", default="base_link", help="Robot base frame used by the policy observation.")
