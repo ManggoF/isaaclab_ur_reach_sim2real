@@ -38,6 +38,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from python.controllers.harl_arm_policy import HarlArmPolicy
 from python.utils.control_timing_recorder import ControlTimingRecorder
 from python.utils.joint_angle_recorder import JointAngleRecorder
+from python.utils.mouth_spoon_pose_recorder import MouthSpoonPoseRecorder, Pose
 from python.utils.ur5e_kinematics import UR5eDLSIK, quat_apply_wxyz, quat_xyzw_to_wxyz
 from deploy.visual_mouth_follow import VisualFollowConfig, VisualMouthFollowMixin
 
@@ -48,6 +49,8 @@ WRENCH_RECORD_DIR = PROJECT_ROOT / "logs" / "wrench_records"
 SAFETY_GAIN_VIS_DIR = PROJECT_ROOT / "logs" / "safety_gain_visualization"
 JOINT_ANGLE_RECORD_DIR = PROJECT_ROOT / "logs" / "joint_angle_records"
 CONTROL_TIMING_RECORD_DIR = PROJECT_ROOT / "logs" / "control_timing"
+MOUTH_SPOON_POSE_RECORD_DIR = PROJECT_ROOT / "logs" / "mouth_spoon_pose"
+MOUTH_SPOON_POSE_FRAME = "base_link"
 _TimedResult = TypeVar("_TimedResult")
 
 
@@ -56,6 +59,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
 
     control_timing_recorder: ControlTimingRecorder | None = None
     joint_angle_recorder: JointAngleRecorder | None = None
+    mouth_spoon_pose_recorder: MouthSpoonPoseRecorder | None = None
+    measured_mouth_pose: tuple[int, Pose] | None = None
     timing_policy: HarlArmPolicy | None = None
 
     STATE_TOPIC = "/scaled_joint_trajectory_controller/controller_state"
@@ -393,6 +398,10 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             CONTROL_TIMING_RECORD_DIR, self.control_period, f"{controller_mode}_{execution_mode}",
             start_ns=recording_start_ns,
         )
+        self.mouth_spoon_pose_recorder = MouthSpoonPoseRecorder(
+            MOUTH_SPOON_POSE_RECORD_DIR, f"{controller_mode}_{execution_mode}",
+            start_ns=recording_start_ns, sample_period_s=self.control_period,
+        )
 
         self.create_subscription(JointTrajectoryControllerState, self.STATE_TOPIC, self.joint_state_callback, 10)
         if not args.fixed_mouth_pose and not self.visual_only_mode:
@@ -401,6 +410,8 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         # 58维策略始终依赖 wrench；debug_wrench 只控制额外日志和CSV记录。
         self.create_subscription(WrenchStamped, self.WRENCH_TOPIC, self.wrench_callback, 10)
         self.init_visual_follow(args)
+        if args.fixed_mouth_pose and not self.visual_follow_enabled:
+            self.create_subscription(PoseStamped, self.mouth_topic, self.measured_mouth_pose_callback, 10)
 
         self.pub = self.create_publisher(JointTrajectory, self.CMD_TOPIC, 10)
         self.timer = self.create_timer(self.control_period, self.step_callback)
@@ -551,13 +562,86 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
                 self.joint_angle_recorder.record(msg.joint_names, msg.feedback.positions)
             except OSError as exc:
                 self.get_logger().warn(f"关节角 CSV 写入失败: {exc}", throttle_duration_sec=2.0)
+        self.record_mouth_spoon_pose(self.last_joint_state_time_ns)
+
+    def remember_measured_mouth_pose(self, stamp_ns: int, position: np.ndarray, quat_wxyz: np.ndarray) -> None:
+        if self.mouth_spoon_pose_recorder is None:
+            return
+        age_s = (self.get_clock().now().nanoseconds - stamp_ns) * 1e-9
+        previous = self.measured_mouth_pose
+        if (stamp_ns <= 0 or not -0.05 <= age_s <= self.NEAR_VISION_MAX_AGE_S
+                or (previous is not None and stamp_ns <= previous[0])):
+            return
+        try:
+            # The camera face model has +Z outward and +Y toward the chin.
+            # A local half turn about X matches the simulator's inward +Z and upward +Y.
+            camera_rotation = R.from_quat(quat_wxyz[[1, 2, 3, 0]])
+            orientation = camera_rotation * R.from_quat([1., 0., 0., 0.])
+            if self.target_frame != MOUTH_SPOON_POSE_FRAME:
+                transform = self.tf_buffer.lookup_transform(
+                    MOUTH_SPOON_POSE_FRAME, self.target_frame, rclpy.time.Time(nanoseconds=stamp_ns),
+                ).transform
+                rotation = transform.rotation
+                translate = transform.translation
+                frame_rotation = R.from_quat([rotation.x, rotation.y, rotation.z, rotation.w])
+                position = frame_rotation.apply(position) + np.array([translate.x, translate.y, translate.z])
+                orientation = frame_rotation * orientation
+        except (tf2_ros.TransformException, ValueError):
+            return
+        self.measured_mouth_pose = stamp_ns, (position, quat_xyzw_to_wxyz(orientation.as_quat()))
+
+    def measured_mouth_pose_callback(self, msg: PoseStamped) -> None:
+        try:
+            position, rotation = self.visual_pose_in_base(msg)
+        except (tf2_ros.TransformException, ValueError):
+            return
+        self.remember_measured_mouth_pose(
+            self.visual_stamp_ns(msg), position, quat_xyzw_to_wxyz(rotation.as_quat()),
+        )
+
+    def record_mouth_spoon_pose(self, now_ros_ns: int) -> None:
+        recorder = self.mouth_spoon_pose_recorder
+        if recorder is None:
+            return
+        sample_ns = recorder.sample_time_ns()
+        if sample_ns is None:
+            return
+        mouth = None
+        if self.measured_mouth_pose is not None:
+            stamp_ns, measured = self.measured_mouth_pose
+            age_s = (now_ros_ns - stamp_ns) * 1e-9
+            if -0.05 <= age_s <= self.NEAR_VISION_MAX_AGE_S:
+                mouth = measured
+        spoon = None
+        ee_pose = self.lookup_ee_pose(require_fresh=True, timeout_s=0., frame_id=MOUTH_SPOON_POSE_FRAME)
+        if ee_pose is not None:
+            ee_pos, ee_quat = ee_pose
+            if np.all(np.isfinite(ee_quat)) and np.linalg.norm(ee_quat) > 1e-6:
+                spoon = (ee_pos + quat_apply_wxyz(ee_quat, self.SPOON_OFFSET), ee_quat)
+        recorder.record(sample_ns, mouth, spoon)
 
     def save_run_curves(self) -> None:
         joint = self.joint_angle_recorder
         timing = self.control_timing_recorder
-        end_time_s = max(self.control_period, joint.last_time_s if joint else 0., timing.last_time_s if timing else 0.)
+        poses = self.mouth_spoon_pose_recorder
+        last_times = [recorder.last_time_s for recorder in (joint, timing, poses) if recorder is not None]
+        end_time_s = max([self.control_period, *last_times])
         self.save_joint_angle_curve(end_time_s)
         self.save_control_timing_curve(end_time_s)
+        if poses is not None:
+            reason = self.episode_stop_reason
+            if reason is None or (self.reset_started and not self.reset_finished):
+                outcome = "incomplete"
+            elif reason == "TIMEOUT" or self.fsm_state == "RESET_FAILED":
+                outcome = "timeout"
+            else:
+                outcome = "success" if reason == "SUCCESS" else "failure"
+            try:
+                png_path = poses.close(outcome=outcome)
+                if png_path is not None:
+                    self.get_logger().info(f"嘴部与勺心位姿曲线已保存: png={png_path}, csv={poses.csv_path}")
+            except Exception as exc:
+                self.get_logger().warn(f"嘴部与勺心位姿曲线保存失败: {exc}")
 
     def save_joint_angle_curve(self, end_time_s: float) -> None:
         recorder = self.joint_angle_recorder
@@ -633,12 +717,15 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         pos = transformed.pose.position
         ori = transformed.pose.orientation
         self.last_face_time_ns = self.get_clock().now().nanoseconds
+        position = np.array([pos.x, pos.y, pos.z], dtype=np.float32)
+        orientation = quat_xyzw_to_wxyz(np.array([ori.x, ori.y, ori.z, ori.w], dtype=np.float32))
+        self.remember_measured_mouth_pose(self.visual_stamp_ns(msg), position, orientation)
 
         if self.LATCH_FIRST_VISION_MOUTH_POSE and self.vision_mouth_pose_latched:
             return
 
-        self.mouth_pos = np.array([pos.x, pos.y, pos.z], dtype=np.float32)
-        self.mouth_quat_wxyz = quat_xyzw_to_wxyz(np.array([ori.x, ori.y, ori.z, ori.w], dtype=np.float32))
+        self.mouth_pos = position
+        self.mouth_quat_wxyz = orientation
         if self.LATCH_FIRST_VISION_MOUTH_POSE:
             self.vision_mouth_pose_latched = True
             self.get_logger().info(
@@ -2572,14 +2659,17 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         self.save_safety_gain_curve_outputs(self.episode_stop_reason or "SUCCESS")
         self.save_run_curves()
 
-    def lookup_ee_pose(self, require_fresh: bool = False, *, timeout_s: float = 0.05) -> tuple[np.ndarray, np.ndarray] | None:
+    def lookup_ee_pose(
+        self, require_fresh: bool = False, *, timeout_s: float = 0.05, frame_id: str | None = None,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        frame = frame_id or self.target_frame
         try:
             transform = self.tf_buffer.lookup_transform(
-                self.target_frame, self.ee_frame, rclpy.time.Time(), timeout=RclpyDuration(seconds=timeout_s)
+                frame, self.ee_frame, rclpy.time.Time(), timeout=RclpyDuration(seconds=timeout_s)
             )
         except tf2_ros.TransformException as exc:
             if timeout_s > 0. and not self.warned_missing_tf:
-                self.get_logger().warn(f"等待 TF {self.target_frame}->{self.ee_frame}: {exc}")
+                self.get_logger().warn(f"等待 TF {frame}->{self.ee_frame}: {exc}")
                 self.warned_missing_tf = True
             return None
 

@@ -619,12 +619,16 @@ SAVE_FULL_SAFETY_GAIN_CURVE = True
 | `logs/joint_angle_records/joint_angles_<时间>_<模式>.csv` | 默认自动记录六关节实际反馈，包括撤回和归位；运行中定期刷新到磁盘 |
 | 同名 `.png` | 六条曲线画在同一张图中，纵轴为 `-2π` 到 `2π` rad；任务结束、归位完成或 `Ctrl+C` 时生成 |
 | `logs/control_timing/control_timing_<时间>_<模式>.csv` / `.png` | 保存 arm 和已启用的学习 safety 策略的推理间隔图，CSV 另保留单次调用耗时。任务结束、自动归位完成或超时及 `Ctrl+C` 时保存 |
+| `logs/mouth_spoon_pose/mouth_spoon_pose_<时间>_<模式>.csv` / `.png` | 与仿真 `pose_curve.py` 同样的 Y–X、Y–Z 轨迹、勺口中心距离和水平朝向图。CSV 沿用仿真字段 |
 | `logs/safety_gain_visualization/safety_gain_curve_<时间>_<原因>.csv` / `.png` | 默认自动保存完整 `gslow`、`glat`、`grec` 和风险数据；episode 停止、自动归位结束/超时或 `Ctrl+C` 时导出 |
 | `logs/safety_gain_visualization/latest_safety_gains.png` | 定期覆盖的实时面板截图，不是完整运行曲线 |
 | `logs/wrench_records/real_wrench_<时间>_<模式>.csv` | 需要 `--debug-wrench` 才生成的额外诊断记录 |
 
-关节 CSV 保留原始实测角度，不做 `±2π` 裁剪或取模。两张图共用记录起点和横轴范围，
-覆盖到任务结束或自动归位结束。
+关节 CSV 保留原始实测角度，不做 `±2π` 裁剪或取模。位姿、关节角和推理时间记录共用时间起点，
+覆盖到任务结束或自动归位结束。位姿图统一使用 UR5 的 `base_link`。嘴部位姿来自新鲜的视觉观测，
+勺心由实测末端 TF 及实机勺心偏移计算。视觉嘴部姿态先转换成与仿真一致的局部 +Z 朝内约定。
+水平朝向以基座 +X 为零，取勺子局部 +Z 和嘴部局部 −Z 的 XY 投影。
+视觉或 TF 超时处保留空缺。位姿 CSV 的 `time_s` 为实机实际采样时间，`env_id` 在实机留空。
 图中每个点是同一策略两次 `act()` 调用开始时间的差，图例给出实测平均频率。
 虚线表示 `--control-hz` 的设定周期（默认 33.33 ms）。
 纯视觉运行也会测量 arm 策略，使用相同的 `--model-path`、`--policy-backend` 和 `--device`。

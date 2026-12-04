@@ -8,11 +8,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from control_msgs.msg import JointTrajectoryControllerState
+from scipy.spatial.transform import Rotation
 
 from deploy.run_task import ArmPolicyDeployNode, parse_args
 from deploy.tests.test_visual_mouth_follow import HybridNode
 from python.utils.control_timing_recorder import ControlTimingRecorder
 from python.utils.joint_angle_recorder import JointAngleRecorder
+from python.utils.mouth_spoon_pose_recorder import MouthSpoonPoseRecorder
 
 
 class VisualOnlyTest(unittest.TestCase):
@@ -92,6 +95,57 @@ class VisualOnlyTest(unittest.TestCase):
             self.assertEqual(len(rows), 7)
             self.assertEqual(rows[0]['interval_ms'], '')
             self.assertGreater(float(rows[1]['interval_ms']), 0.)
+
+    def test_measured_pose_plot_uses_feedback_and_marks_missing_mouth_samples(self):
+        node = self.direct_node()
+        node.VISUAL_TARGET_OFFSET_M = (0., 0., -0.02)
+        node.visual_follow_config.target_offset = node.VISUAL_TARGET_OFFSET_M
+        msg = JointTrajectoryControllerState()
+        msg.joint_names = list(node.JOINT_NAMES)
+        start_ns = node.now_ns
+        with (TemporaryDirectory() as directory,
+              patch('python.utils.mouth_spoon_pose_recorder.perf_counter_ns', lambda: node.now_ns),
+              patch('python.utils.joint_angle_recorder.perf_counter_ns', lambda: node.now_ns)):
+            path = Path(directory)
+            joint = node.joint_angle_recorder = JointAngleRecorder(
+                path, node.JOINT_NAMES, node.control_period, 'motion', start_ns=start_ns,
+            )
+            poses = node.mouth_spoon_pose_recorder = MouthSpoonPoseRecorder(
+                path, 'visual_only_motion', start_ns=start_ns, sample_period_s=node.control_period,
+            )
+            del node.save_joint_angle_curve
+            node.begin_tracking()
+            mouth, _ = node.send_sample()
+            node.tick()
+            self.assertAlmostEqual(node.mouth_pos[2], node.live_mouth[2] - 0.02)
+            expected_spoon, expected_spoon_quat = node.spoon_pose()
+            msg.feedback.positions = node.current_joint_pos.tolist()
+            msg.feedback.velocities = node.current_joint_vel.tolist()
+            node.joint_state_callback(msg)
+            node.now_ns += 500_000_000
+            node.fsm_state = 'RESET'
+            node.joint_state_callback(msg)
+            node.save_run_curves()
+            self.assertIsNone(poses.sample_time_ns())
+            self.assertTrue(poses.png_path.is_file())
+            with poses.csv_path.open(newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            with joint.csv_path.open(newline='') as stream:
+                joint_rows = list(csv.DictReader(stream))
+
+        self.assertEqual([r['time_s'] for r in rows], [r['time_s'] for r in joint_rows])
+        self.assertEqual([r['step'] for r in rows], ['0', '1'])
+        self.assertEqual({r['episode_outcome'] for r in rows}, {'incomplete'})
+        self.assertEqual({r['frame_id'] for r in rows}, {'UR5/base_link'})
+        np.testing.assert_allclose([float(rows[0][f'mouth_{axis}_m']) for axis in 'xyz'], node.live_mouth)
+        camera_rotation = Rotation.from_quat([getattr(mouth.pose.orientation, axis) for axis in 'xyzw'])
+        exported_mouth = Rotation.from_quat([float(rows[0][f'mouth_q{axis}']) for axis in 'xyzw'])
+        outward = camera_rotation.apply([0., 0., 1.])
+        np.testing.assert_allclose(exported_mouth.apply([0., 0., -1.]), outward, atol=1e-7)
+        np.testing.assert_allclose([float(rows[0][f'mouth_open_dir_{axis}']) for axis in 'xyz'], outward, atol=1e-7)
+        self.assertTrue(all(np.isnan(float(rows[1][f'mouth_{axis}_m'])) for axis in 'xyz'))
+        np.testing.assert_allclose([float(rows[1][f'spoon_{axis}_m']) for axis in 'xyz'], expected_spoon)
+        np.testing.assert_allclose([float(rows[1][f'spoon_q{axis}']) for axis in 'wxyz'], expected_spoon_quat, atol=1e-7)
 
     def test_timing_continues_through_feed_and_reset_on_the_joint_time_axis(self):
         def run(node):

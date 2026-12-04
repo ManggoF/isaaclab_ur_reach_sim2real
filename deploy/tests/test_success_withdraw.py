@@ -103,7 +103,7 @@ class OfflineDeployNode(ArmPolicyDeployNode):
     def compute_mouth_axis(self, invert=True):
         return self.mouth_axis.copy() if invert else -self.mouth_axis
 
-    def lookup_ee_pose(self, require_fresh=False, *, timeout_s=0.05):
+    def lookup_ee_pose(self, require_fresh=False, *, timeout_s=0.05, frame_id=None):
         pos, rot = self.ik.fk(self.current_joint_pos)
         ros_frame = R.from_rotvec([0.0, 0.0, math.pi])
         quat_xyzw = (ros_frame * rot).as_quat()

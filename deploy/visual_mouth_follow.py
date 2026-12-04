@@ -283,6 +283,7 @@ class VisualMouthFollowMixin:
                 self.get_logger().warn("视觉跟随目标跳变，本帧拒绝更新: " + self.visual_pose_reject_reason, throttle_duration_sec=1.0)
                 return
         self.visual_raw_pos, self.visual_raw_axis = pos.copy(), axis.copy()
+        self.remember_measured_mouth_pose(stamp, pos, rotation.as_quat()[[3, 0, 1, 2]])
         self.visual_pose_rejected = False
         self.visual_pose_reject_reason = ''
         self.visual_pose_accepted_count += 1
