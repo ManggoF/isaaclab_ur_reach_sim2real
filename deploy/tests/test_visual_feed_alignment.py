@@ -451,28 +451,32 @@ class VisualFeedAlignmentTest(unittest.TestCase):
         return (np.asarray(feed.points[first_locked - 1].positions),
                 np.asarray(feed.points[first_locked].positions))
 
-    def test_confirmed_head_motion_just_before_minus_51_mm_withdraws_and_feeds_at_new_target(self):
+    def test_confirmed_head_motion_just_before_minus_51_mm_replaces_feed_with_alignment(self):
         node = self.dispatched_locked_feed()
         node.current_joint_pos, _ = self.joint_feedback_around_final_lock(node)
-        locked_axis = node.visual_feed_axis.copy()
         moved = node.live_mouth + [0., 0., 0.025]
+        commands_before_relock = len(node.commands)
         for _ in range(10):
             self.send_wrist_head(node, moved, gap_mm=5.)
             node.tick()
-            if node.success_withdraw_trajectory_sent:
+            if node.fsm_state == 'VISUAL_TRACK':
                 break
-        self.assertTrue(node.success_withdraw_trajectory_sent)
-        self.assertEqual(node.fsm_state, 'SUCCESS_WITHDRAW')
-        self.assertEqual(len(node.trajectories), 2)
-        np.testing.assert_allclose(node.success_withdraw_direction, -locked_axis, atol=1e-7)
-        node.current_joint_pos = np.asarray(node.trajectories[-1].points[-1].positions)
-        for _ in range(node.SUCCESS_WITHDRAW_STABLE_STEPS + 2):
-            self.send_wrist_head(node, moved, gap_mm=5.)
-            node.tick()
         self.assertEqual(node.fsm_state, 'VISUAL_TRACK')
+        self.assertFalse(node.success_withdraw_trajectory_sent)
         self.assertFalse(node.reset_started)
         self.assertFalse(node.visual_feed_trajectory_sent)
+        self.assertFalse(node.visual_feed_trajectory_planned)
+        self.assertEqual(node.visual_open_samples, 0)
+        self.assertEqual(len(node.trajectories), 1)
+        self.assertEqual(len(node.commands), commands_before_relock + 1)
+        step = node.commands[-1] - node.current_joint_pos
+        self.assertGreater(np.linalg.norm(step), 0.)
+        self.assertLessEqual(np.max(np.abs(step)), node.args.max_joint_step + 1e-9)
         np.testing.assert_allclose(node.mouth_pos, moved, atol=1e-7)
+        waiting_point = moved - node.visual_alignment_target.axis * node.visual_follow_config.standoff
+        previous_error = np.linalg.norm(node.spoon_pose()[0] - waiting_point)
+        with patch.object(node, 'current_joint_pos', node.commands[-1]):
+            self.assertLess(np.linalg.norm(node.spoon_pose()[0] - waiting_point), previous_error)
 
         node.follow_commands = True
         for _ in range(240):
@@ -481,8 +485,25 @@ class VisualFeedAlignmentTest(unittest.TestCase):
             if node.visual_feed_trajectory_sent:
                 break
         self.assertTrue(node.visual_feed_trajectory_sent)
-        self.assertEqual(len(node.trajectories), 3)
+        self.assertEqual(len(node.trajectories), 2)
         np.testing.assert_allclose(node.visual_feed_mouth, moved, atol=1e-7)
+
+    def test_relock_holds_if_new_mouth_plane_has_passed_the_spoon(self):
+        node = self.dispatched_locked_feed()
+        node.current_joint_pos, _ = self.joint_feedback_around_final_lock(node)
+        position = node.current_joint_pos.copy()
+        moved = node.live_mouth - node.visual_feed_axis * 0.07
+        commands_before_relock = len(node.commands)
+        for _ in range(10):
+            self.send_wrist_head(node, moved, gap_mm=15.)
+            node.tick()
+        self.assertEqual(node.fsm_state, 'VISUAL_TRACK')
+        self.assertTrue(node.visual_holding)
+        self.assertFalse(node.visual_feed_trajectory_sent)
+        self.assertEqual(node.visual_open_samples, 0)
+        self.assertEqual(len(node.trajectories), 1)
+        self.assertEqual(len(node.commands), commands_before_relock + 1)
+        np.testing.assert_array_equal(node.commands[-1], position)
 
     def test_occluded_mouth_and_unconfirmed_head_motion_keep_feeding_before_minus_51_mm(self):
         node = self.dispatched_locked_feed()
@@ -531,7 +552,6 @@ class VisualFeedAlignmentTest(unittest.TestCase):
                 break
         self.assertTrue(node.success_withdraw_trajectory_sent)
         self.assertEqual(node.fsm_state, 'SUCCESS_WITHDRAW')
-        self.assertFalse(node.visual_realign_after_withdraw)
         self.assertEqual(len(node.trajectories), 2)
         np.testing.assert_allclose(node.success_withdraw_direction, -axis, atol=1e-7)
         node.current_joint_pos = np.asarray(node.trajectories[-1].points[-1].positions)

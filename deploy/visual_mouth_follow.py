@@ -145,7 +145,6 @@ class VisualMouthFollowMixin:
         self.visual_alignment_target = None
         self.visual_alignment_standoff = None
         self.visual_head_reference = None
-        self.visual_realign_after_withdraw = False
         self.visual_open_since_ns = None
         self.visual_last_open_sample_ns = None
         self.visual_open_source = None
@@ -478,23 +477,6 @@ class VisualMouthFollowMixin:
             f'有效开口={opening_sample[2]:.1f}mm。'
         )
 
-    def resume_visual_alignment_after_withdraw(self, spoon):
-        self.visual_realign_after_withdraw = False
-        relock = self.confirmed_visual_relock()
-        if relock is not None:
-            self.apply_visual_relock(*relock)
-        locked = self.visual_alignment_target
-        mouth = locked.position + self.visual_target_offset_world(locked.axis)
-        if (mouth - spoon) @ locked.axis < self.visual_follow_config.standoff * 0.5:
-            self.stop_episode('FAILURE', '撤回后仍距新嘴部平面过近，无法重新对齐。', spoon)
-            return
-        self.fsm_state = 'VISUAL_TRACK'
-        self.visual_feed_locked = False
-        self.visual_feed_trajectory_sent = False
-        self.visual_last_command_ns = None
-        self.reset_visual_open_debounce()
-        self.get_logger().info('沿原喂入轴撤回已确认，开始对齐新锁定目标。')
-
     def visual_wait_status(self):
         if self.visual_pose_received_count == 0:
             return f'尚未收到任何 {self.visual_pose_topic} 消息；检查融合节点'
@@ -567,11 +549,15 @@ class VisualMouthFollowMixin:
         return angle, float(np.linalg.norm(lateral))
 
     def return_to_visual_alignment(self, reason, *, hold=True):
+        sent = self.visual_feed_trajectory_sent
         self.fsm_state = 'VISUAL_TRACK'
         self.visual_feed_locked = False
+        self.visual_feed_final_lock = False
         self.visual_feed_trajectory_planned = False
+        self.visual_feed_trajectory_sent = False
+        self.visual_feed_stable_steps = 0
         self.visual_last_command_ns = None
-        message = '喂入尚未下发，重新进行最终对齐: ' + reason
+        message = ('切换前送轨迹，重新对齐: ' if sent else '喂入尚未下发，重新进行最终对齐: ') + reason
         if hold:
             self.hold_visual_position(message)
         else:
@@ -885,6 +871,9 @@ class VisualMouthFollowMixin:
             else:
                 self.stop_episode("TIMEOUT", "视觉跟随等待超时", spoon)
             return
+        if feeding and self.visual_feed_interrupted_reason:
+            self.abort_visual_feed(spoon, quat, "机器人反馈曾中断: " + self.visual_feed_interrupted_reason)
+            return
         if feeding and self.visual_alignment_target is not None:
             self.latch_visual_feed_final_lock(spoon)
         if self.visual_alignment_target is not None and not self.visual_feed_final_lock:
@@ -897,15 +886,11 @@ class VisualMouthFollowMixin:
             )
             if relock is not None:
                 self.apply_visual_relock(*relock)
-                if feeding and self.visual_feed_trajectory_sent:
-                    self.visual_realign_after_withdraw = self.fsm_state == "VISUAL_FEED"
-                    self.start_success_withdraw(spoon, quat)
-                    if not self.episode_stopped:
-                        self.update_success_withdraw()
-                    return
                 if feeding:
-                    self.fsm_state = "VISUAL_TRACK"
-                    self.visual_feed_locked = False
+                    if self.visual_feed_trajectory_sent:
+                        self.visual_alignment_standoff = None
+                    # Reset the command interval so this tick replaces the in-flight trajectory.
+                    self.return_to_visual_alignment('腕部相机确认头部移动，转向新嘴前等待点', hold=False)
                     feeding = False
         use_locked_target = (feeding and self.visual_feed_locked) or self.visual_alignment_target is not None
         if not use_locked_target and (
@@ -916,9 +901,6 @@ class VisualMouthFollowMixin:
                 self.hold_visual_position("等待新鲜视觉嘴部位姿: " + self.visual_wait_status())
             return
         if feeding:
-            if self.visual_feed_interrupted_reason:
-                self.abort_visual_feed(spoon, quat, "机器人反馈曾中断: " + self.visual_feed_interrupted_reason)
-                return
             if not self.visual_feed_locked:
                 movement = float(np.linalg.norm(self.visual_raw_pos - self.visual_feed_observed_mouth))
                 angle = math.acos(float(np.clip(np.dot(self.visual_raw_axis, self.visual_feed_observed_axis), -1., 1.)))
@@ -962,7 +944,7 @@ class VisualMouthFollowMixin:
                     locked = self.visual_alignment_target
                     axis = locked.axis
                     mouth = locked.position + self.visual_target_offset_world(axis)
-                    # After a retreat there can be room to approach a locked target at the far speed.
+                    # A moved head can leave room to approach the locked target at the far speed.
                     # Use axial clearance and a current head pose consistent with the lock.
                     wait_error = 0.
                     if self.visual_head_reference is not None:
@@ -980,6 +962,9 @@ class VisualMouthFollowMixin:
                 self.hold_visual_position(f"视觉目标超出跟随中心附近 {cfg.max_travel * 100:.0f} cm 的范围。")
                 return
             self.set_visual_safety_target(mouth, axis)
+            if self.visual_alignment_target is not None and (mouth - spoon) @ axis <= 0.:
+                self.hold_visual_position("勺心已到达新锁定嘴平面，等待嘴前对齐空间。")
+                return
             opening_sample, opening_reason = self.visual_opening_observation()
             stable_open = self.update_visual_open_debounce(opening_sample)
             desired_axis = self.compute_mouth_axis()

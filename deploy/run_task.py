@@ -2137,9 +2137,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         self.withdraw_distance_m = (
             self.SAFETY_STRENGTHEN_WITHDRAW_DISTANCE_M if safety_triggered else float(self.args.withdraw_distance)
         )
-        withdraw_label = "安全加强" if safety_triggered else (
-            "重新对齐前" if self.visual_realign_after_withdraw else "成功后"
-        )
+        withdraw_label = "安全加强" if safety_triggered else "成功后"
         self.previous_arm_action.fill(0.0)
         if not safety_triggered:
             self.previous_safety_action.fill(0.0)
@@ -2195,9 +2193,7 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         assert self.success_withdraw_direction is not None
         assert self.success_withdraw_quat_wxyz is not None
         assert self.success_withdraw_start_time_ns is not None
-        withdraw_label = "安全加强" if self.withdrawal_reason == "SAFETY" else (
-            "重新对齐前" if self.visual_realign_after_withdraw else "成功后"
-        )
+        withdraw_label = "安全加强" if self.withdrawal_reason == "SAFETY" else "成功后"
         now_ns = self.get_clock().now().nanoseconds
         elapsed_s = (now_ns - self.success_withdraw_start_time_ns) * 1.0e-9
         if elapsed_s >= self.SUCCESS_WITHDRAW_TIMEOUT_S:
@@ -2263,9 +2259,6 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         self.success_withdraw_stable_steps = self.success_withdraw_stable_steps + 1 if pose_reached and settled else 0
         if self.success_withdraw_stable_steps >= self.SUCCESS_WITHDRAW_STABLE_STEPS:
             self.success_withdraw_complete = True
-            if self.visual_realign_after_withdraw:
-                self.resume_visual_alignment_after_withdraw(spoon_center)
-                return
             self.fsm_state = "DONE"
             self.stop_episode(
                 self.withdrawal_reason, f"{withdraw_label}已沿进入方向的反方向撤回 {progress:.3f}m，开始归位。", spoon_center
