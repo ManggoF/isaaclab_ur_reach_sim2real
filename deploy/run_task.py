@@ -393,13 +393,15 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
             self.get_logger().warn(f"无法创建关节角记录文件: {exc}")
 
         controller_mode = "visual_only" if self.visual_only_mode else "policy"
-        execution_mode = "dry_run" if args.dry_run else "motion"
+        if args.dry_run:
+            recording_mode = f"{controller_mode}_dry_run"
+        else:
+            recording_mode = None if self.visual_only_mode else "policy_motion"
         self.control_timing_recorder = ControlTimingRecorder(
-            CONTROL_TIMING_RECORD_DIR, self.control_period, f"{controller_mode}_{execution_mode}",
-            start_ns=recording_start_ns,
+            CONTROL_TIMING_RECORD_DIR, mode=recording_mode, start_ns=recording_start_ns,
         )
         self.mouth_spoon_pose_recorder = MouthSpoonPoseRecorder(
-            MOUTH_SPOON_POSE_RECORD_DIR, f"{controller_mode}_{execution_mode}",
+            MOUTH_SPOON_POSE_RECORD_DIR, recording_mode,
             start_ns=recording_start_ns, sample_period_s=self.control_period,
         )
 
@@ -698,10 +700,10 @@ class ArmPolicyDeployNode(VisualMouthFollowMixin, Node):
         try:
             png_path = recorder.save(end_time_s=end_time_s)
             self.get_logger().info(
-                f"策略推理间隔图已保存: png={png_path}, csv={recorder.csv_path}, samples={recorder.sample_count}"
+                f"策略推理耗时图已保存: png={png_path}, csv={recorder.csv_path}, samples={recorder.sample_count}"
             )
         except Exception as exc:
-            self.get_logger().warn(f"策略推理间隔图保存失败: {exc}")
+            self.get_logger().warn(f"策略推理耗时图保存失败: {exc}")
 
     def speed_scaling_callback(self, msg: Float64) -> None:
         self.speed_scaling = float(msg.data)

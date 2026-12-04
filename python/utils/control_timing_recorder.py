@@ -7,16 +7,17 @@ from time import perf_counter_ns
 
 
 class ControlTimingRecorder:
-    SERIES = {
-        "arm_policy": ("Arm policy", "tab:blue"),
-        "safety_policy": ("Safety policy", "tab:orange"),
+    SERIES_COLORS = {
+        "arm_policy": "tab:blue",
+        "safety_policy": "tab:orange",
     }
 
-    def __init__(self, output_dir: Path, control_period_s: float, mode: str, *, start_ns: int | None = None) -> None:
-        self.control_period_ms = control_period_s * 1000.0
-        self.mode = mode.replace("_", " ")
+    def __init__(
+        self, output_dir: Path, *, mode: str | None = None, start_ns: int | None = None,
+    ) -> None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        self.csv_path = output_dir / f"control_timing_{stamp}_{mode}.csv"
+        suffix = f"_{mode}" if mode else ""
+        self.csv_path = output_dir / f"control_timing_{stamp}{suffix}.csv"
         self.png_path = self.csv_path.with_suffix(".png")
         self._start_ns = perf_counter_ns() if start_ns is None else start_ns
         self._previous_start_ns: dict[str, int] = {}
@@ -58,35 +59,26 @@ class ControlTimingRecorder:
         figure = Figure(figsize=(11.0, 4.5))
         FigureCanvasAgg(figure)
         axis = figure.subplots()
-        axis.set_title(f"Policy Inference Interval ({self.mode})")
-        axis.set_ylabel("Start-to-start interval (ms)")
-        axis.set_ylim(0, max(50.0, 1.1 * self.control_period_ms))
-        axis.set_xlabel("Elapsed run time (s)")
+        axis.set_ylabel("Inference time (ms)")
+        axis.set_xlabel("Time (s)")
+        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
         if end_time_s is not None:
             axis.set_xlim(0., end_time_s)
         axis.grid(True, alpha=0.3)
-        axis.axhline(
-            self.control_period_ms, color="0.45", linestyle="--", linewidth=1.0,
-            label=f"Configured period: {self.control_period_ms:.2f} ms",
-        )
 
         try:
-            has_intervals = False
-            for operation, (label, color) in self.SERIES.items():
-                samples = [(t, interval) for t, kind, _, _, interval in self._samples
-                           if kind == operation and interval is not None]
+            for operation, color in self.SERIES_COLORS.items():
+                samples = [(t, duration_ms) for t, kind, _, duration_ms, _ in self._samples
+                           if kind == operation]
                 if not samples:
                     continue
-                times, intervals = zip(*samples)
-                observed_hz = 1000.0 * len(intervals) / sum(intervals)
+                times, durations_ms = zip(*samples)
                 axis.plot(
-                    times, intervals, ".", color=color, markersize=3, alpha=0.75,
-                    label=f"{label} ({observed_hz:.2f} Hz average)",
+                    times, durations_ms, color=color, linestyle="-", linewidth=1.2, alpha=0.75,
                 )
-                has_intervals = True
-            if not has_intervals:
-                axis.text(0.5, 0.65, "At least two calls are needed per policy", transform=axis.transAxes, ha="center")
-            axis.legend(loc="upper right")
+            axis.set_ylim(bottom=0.)
+            if not axis.lines:
+                axis.text(0.5, 0.65, "No inference samples", transform=axis.transAxes, ha="center")
             figure.tight_layout()
             figure.savefig(self.png_path, dpi=180)
         finally:

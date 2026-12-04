@@ -70,7 +70,7 @@ class VisualOnlyTest(unittest.TestCase):
         self.add_timing_policy(timed)
 
         with TemporaryDirectory() as directory:
-            recorder = ControlTimingRecorder(Path(directory), timed.control_period, 'visual_only_motion')
+            recorder = ControlTimingRecorder(Path(directory))
             timed.control_timing_recorder = recorder
             for node in (baseline, timed):
                 node.follow_commands = False
@@ -89,6 +89,7 @@ class VisualOnlyTest(unittest.TestCase):
 
             timed.stop_episode('TIMEOUT', 'test end', timed.last_spoon)
             self.assertTrue(recorder.png_path.is_file())
+            self.assertRegex(recorder.png_path.name, r'^control_timing_\d{8}_\d{6}_\d{6}\.png$')
             with recorder.csv_path.open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual({row['operation'] for row in rows}, {'arm_policy'})
@@ -111,7 +112,7 @@ class VisualOnlyTest(unittest.TestCase):
                 path, node.JOINT_NAMES, node.control_period, 'motion', start_ns=start_ns,
             )
             poses = node.mouth_spoon_pose_recorder = MouthSpoonPoseRecorder(
-                path, 'visual_only_motion', start_ns=start_ns, sample_period_s=node.control_period,
+                path, start_ns=start_ns, sample_period_s=node.control_period,
             )
             del node.save_joint_angle_curve
             node.begin_tracking()
@@ -128,6 +129,7 @@ class VisualOnlyTest(unittest.TestCase):
             node.save_run_curves()
             self.assertIsNone(poses.sample_time_ns())
             self.assertTrue(poses.png_path.is_file())
+            self.assertRegex(poses.png_path.name, r'^mouth_spoon_pose_\d{8}_\d{6}_\d{6}\.png$')
             with poses.csv_path.open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
             with joint.csv_path.open(newline='') as stream:
@@ -197,7 +199,7 @@ class VisualOnlyTest(unittest.TestCase):
                 Path(directory), node.JOINT_NAMES, node.control_period, 'motion', start_ns=clock(),
             )
             timing = node.control_timing_recorder = ControlTimingRecorder(
-                Path(directory), node.control_period, 'visual_only_motion', start_ns=clock(),
+                Path(directory), start_ns=clock(),
             )
             del node.save_joint_angle_curve
             with patch.object(joint, 'close', wraps=joint.close) as close_joint, \

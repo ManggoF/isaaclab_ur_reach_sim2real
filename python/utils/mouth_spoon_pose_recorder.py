@@ -45,10 +45,11 @@ MISSING_POSE = (float("nan"),) * 7
 
 class MouthSpoonPoseRecorder:
     def __init__(
-        self, output_dir: Path, mode: str, *, start_ns: int, sample_period_s: float,
+        self, output_dir: Path, mode: str | None = None, *, start_ns: int, sample_period_s: float,
     ) -> None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        self.csv_path = output_dir / f"mouth_spoon_pose_{stamp}_{mode}.csv"
+        suffix = f"_{mode}" if mode else ""
+        self.csv_path = output_dir / f"mouth_spoon_pose_{stamp}{suffix}.csv"
         self.png_path = self.csv_path.with_suffix(".png")
         self._start_ns = start_ns
         self._period_ns = round(sample_period_s * 1e9)
